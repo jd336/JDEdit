@@ -2955,10 +2955,11 @@ static void OpenDonatePage(void)
     HMODULE shell32;
     JShellExecuteAFn shellExecute;
 
-    IniStr("Help", "DonateURL", "https://github.com/", url, sizeof(url));
+    IniStr("Help", "DonateURL",
+           "https://jd336.github.io/donate/", url, sizeof(url));
     wsprintfA(message,
               Tr("donate.text",
-                 "Thank you for using JDEdit.\r\n\r\nProject / donation page:\r\n%s\r\n\r\nOpen it in your browser?"),
+                 "Thank you for using JDEdit.\r\n\r\nDonation page:\r\n%s\r\n\r\nOpen it in your browser?"),
               url);
     result = JMessageBox(g_hMain, message,
                          Tr("help.donate", "Donate / Project Home"),

@@ -101,6 +101,12 @@ Documents and local history remain on the local machine unless an explicitly lau
 
 Clearing the cache may remove local snapshots that have not been committed to an external version-control system.
 
+## Support
+
+If JDEdit is useful to you, donation options are available at:
+
+<https://jd336.github.io/donate/>
+
 ## License
 
 JDEdit is released under the [MIT License](LICENSE).
