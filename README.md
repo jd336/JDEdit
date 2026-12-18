@@ -4,8 +4,6 @@ A fast, portable, native-Windows text and code editor with local history, an int
 
 JDEdit is written in C against the native Win32 API. It does not require an Electron-style runtime, an installer, a system-wide configuration area, or a cloud account.
 
-![JDEdit interface](docs/screenshot.png)
-
 ## Download
 
 GitHub Releases publish the application executable only:
@@ -68,6 +66,14 @@ syntax\
 - Grouped language menu based on installed language files.
 - Compact native menus and persistent settings in `JDEdit.ini`.
 - Embedded application icon and Windows manifest in release executables.
+
+## Screenshots
+
+| Code editing and integrated CMD | Markdown split preview |
+|---|---|
+| ![Java syntax highlighting and output panel](docs/screenshot-1.png) | ![Markdown editor and preview](docs/screenshot-2.png) |
+| Run and compile toolchain settings | Grouped language menu |
+| ![Code toolchain settings](docs/screenshot-3.png) | ![Language selection menu](docs/screenshot-4.png) |
 
 ## Repository layout
 
