@@ -1,5 +1,7 @@
 # JDEdit
 
+English | [简体中文](README.zh-CN.md)
+
 A fast, portable, native-Windows text and code editor with local history, an integrated command panel, Markdown preview, syntax highlighting, and practical developer toolchain integration.
 
 JDEdit is written in C against the native Win32 API. It does not require an Electron-style runtime, an installer, a system-wide configuration area, or a cloud account.
@@ -82,6 +84,7 @@ The repository includes the application source, runtime resources, build scripts
 ```text
 JDEdit/
 ├─ README.md
+├─ README.zh-CN.md
 ├─ LICENSE
 ├─ assets/       # Application icons and Windows manifest
 ├─ docs/         # Documentation images
