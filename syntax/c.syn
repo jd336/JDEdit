@@ -1,0 +1,24 @@
+[language]
+name=C/C++
+extensions=c,h,cpp,hpp,cc,cxx
+line_comment=//
+block_start=/*
+block_end=*/
+string_quote="
+char_quote='
+preprocessor=#
+markup=0
+
+[keywords]
+auto break case const continue default do else enum extern for goto if inline
+register restrict return sizeof static struct switch typedef union volatile
+while alignas alignof and and_eq asm bitand bitor bool catch class compl
+constexpr const_cast delete dynamic_cast explicit export false friend mutable
+namespace new noexcept not not_eq nullptr operator or or_eq private protected
+public reinterpret_cast static_cast template this thread_local throw true try
+typeid typename using virtual wchar_t xor xor_eq
+
+[types]
+void char short int long float double signed unsigned size_t ssize_t int8_t
+int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t size_t BOOL DWORD
+HANDLE HWND HINSTANCE WPARAM LPARAM LRESULT COLORREF HDC HFONT HBRUSH

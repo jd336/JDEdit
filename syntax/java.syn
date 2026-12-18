@@ -1,0 +1,22 @@
+[language]
+name=Java
+extensions=java
+line_comment=//
+block_start=/*
+block_end=*/
+string_quote="
+char_quote='
+preprocessor=@
+markup=0
+
+[keywords]
+abstract assert break case catch class const continue default do else enum
+extends final finally for goto if implements import instanceof interface
+native new package private protected public return static strictfp super
+switch synchronized this throw throws transient try void volatile while
+record sealed permits yield var true false null
+
+[types]
+boolean byte char short int long float double String Object Integer Long
+Double Boolean Character List Map Set ArrayList HashMap HashSet Optional
+Stream Path File IOException RuntimeException

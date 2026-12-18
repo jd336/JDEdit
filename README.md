@@ -1,2 +1,106 @@
 # JDEdit
-京当文本编辑器，最小的多功能文本代码编辑器，可运行/编译Java、C、Go、Rust，支持Git、多语言
+
+A fast, portable, native-Windows text and code editor with local history, an integrated command panel, Markdown preview, syntax highlighting, and practical developer toolchain integration.
+
+JDEdit is written in C against the native Win32 API. It does not require an Electron-style runtime, an installer, a system-wide configuration area, or a cloud account.
+
+## Download
+
+GitHub Releases publish the application executable only:
+
+- `JDEdit-1.0.0.exe`
+
+The executable can start by itself. Language and syntax resources are distributed in this repository so you can download only what you need.
+
+```text
+JDEdit.exe
+lang\
+syntax\
+```
+
+- `lang/`: language resources. Download the `.ini` files for the languages you want and place them in a `lang` folder next to `JDEdit.exe`.
+- `syntax/`: external syntax definitions. Download the `.syn` files you need and place them in a `syntax` folder next to `JDEdit.exe`.
+- If a resource folder or file is missing, JDEdit falls back to its built-in English interface behavior.
+- `JDEdit.ini`, local history, cache, and runtime-generated data are created beside the executable and are not distributed in the repository.
+
+## Features
+
+### Editing
+
+- Multi-tab editing with save-state feedback.
+- UTF-8, UTF-8 BOM, ANSI, and UTF-16 LE encodings.
+- CRLF, LF, and CR line endings.
+- Adjustable font size and word wrap.
+- Word wrap is enabled by default for prose and general text files; source-code and engineering files keep horizontal scrolling for predictable navigation.
+- Status bar showing cursor position, character count, file type, encoding, line ending, and save state.
+- Command-line file opening and standard open, save, and save-as workflows.
+
+### Markdown and syntax highlighting
+
+- New Markdown documents open with an editor/preview split.
+- Markdown preview supports headings, emphasis, inline code, links, lists, block quotes, code blocks, and basic tables.
+- Syntax highlighting is loaded from external `.syn` files.
+- Included definitions cover common formats such as C/C++, Java, JavaScript, Python, Go, Rust, HTML, and XML.
+
+### Local history and recovery
+
+- SHA-256 content-addressed snapshots.
+- Parent/child version chains for undo and redo.
+- In-memory history for unsaved documents.
+- Persistence after the first save.
+- History continuity after rename, move, or save-as when the content chain matches.
+- Recovery prompts for newer cached snapshots after unexpected exits.
+
+### Command panel and developer tools
+
+- Output panel with an interactive CMD session.
+- New command sessions start in the current document directory.
+- Run, compile, format, and supported Git actions can automatically show the output panel.
+- Separate run and compile configuration pages and argument profiles.
+- Workflows for Java, C/C++, Python, Go, Rust, Node.js, npm, TypeScript, Maven, Git, clang-format, Black, gofmt, and rustfmt.
+- Lightweight Git actions for common clone, status, pull/update, and checkout operations.
+
+### Interface
+
+- Light and dark themes for menus, tabs, panels, scrollbars, dialogs, and Markdown preview.
+- Grouped language menu based on installed language files.
+- Compact native menus and persistent settings in `JDEdit.ini`.
+- Embedded application icon and Windows manifest in release executables.
+
+## Repository layout
+
+The source repository intentionally keeps a minimal top-level structure:
+
+```text
+JDEdit/
+├─ README.md
+├─ LICENSE
+├─ lang/
+├─ syntax/
+└─ src/
+```
+
+Generated binaries, local configuration, cache, build output, screenshots, tests, and local helper scripts are not tracked in this minimal source snapshot.
+
+## Configuration
+
+Most settings are available from the application menus and dialogs. Advanced settings are stored in `JDEdit.ini` next to the executable, including:
+
+- Theme and font preferences.
+- Default encoding and word-wrap behavior.
+- Selected language.
+- Runtime, compiler, Git, Maven, Node.js, and formatter paths.
+- Run and compile arguments.
+- Window placement and optional help/donation URLs.
+
+An empty tool path means that the tool was neither configured manually nor found in the current process path.
+
+## Privacy
+
+Documents and local history remain on the local machine unless an explicitly launched external tool accesses the network. Git, package managers, compilers, and other child processes follow their own configuration and network behavior.
+
+Clearing the cache may remove local snapshots that have not been committed to an external version-control system.
+
+## License
+
+JDEdit is released under the [MIT License](LICENSE).

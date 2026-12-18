@@ -1,0 +1,20 @@
+[language]
+name=Python
+extensions=py,pyw
+line_comment=#
+block_start=
+block_end=
+string_quote="
+char_quote='
+preprocessor=
+markup=0
+
+[keywords]
+False None True and as assert async await break class continue def del elif
+else except finally for from global if import in is lambda nonlocal not or
+pass raise return try while with yield
+
+[types]
+bool bytearray bytes complex dict float frozenset int list object range set
+str tuple type Exception ValueError TypeError RuntimeError print len range
+open enumerate zip map filter sorted

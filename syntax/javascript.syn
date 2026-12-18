@@ -1,0 +1,24 @@
+[language]
+name=JavaScript/TypeScript
+extensions=js,jsx,mjs,cjs,ts,tsx
+line_comment=//
+block_start=/*
+block_end=*/
+string_quote="
+char_quote='
+preprocessor=
+markup=0
+
+[keywords]
+abstract any as async await boolean break case catch class const continue
+debugger declare default delete do else enum export extends false finally
+for from function get if implements import in infer instanceof interface is
+keyof let module namespace never new null number object of package private
+protected public readonly require return set static string super switch
+symbol this throw true try type typeof undefined unique unknown var void while
+yield
+
+[types]
+Array Boolean Date Error Function Map Number Object Promise RegExp Set String
+Symbol WeakMap WeakSet JSON Math console window document HTMLElement Node
+React JSX

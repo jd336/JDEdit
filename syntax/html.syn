@@ -1,0 +1,18 @@
+[language]
+name=HTML
+extensions=html,htm
+line_comment=
+block_start=<!--
+block_end=-->
+string_quote="
+char_quote='
+preprocessor=
+markup=1
+
+[keywords]
+html head body title meta link script style div span p h1 h2 h3 h4 h5 h6 ul
+ol li table thead tbody tr td th form input button select option textarea a
+img section header footer nav main article aside label br hr
+
+[types]
+id class style src href type name value placeholder onclick onchange

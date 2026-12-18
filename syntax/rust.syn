@@ -1,0 +1,20 @@
+[language]
+name=Rust
+extensions=rs
+line_comment=//
+block_start=/*
+block_end=*/
+string_quote="
+char_quote='
+preprocessor=#
+markup=0
+
+[keywords]
+as async await break const continue crate dyn else enum extern false fn for
+if impl in let loop match mod move mut pub ref return self Self static struct
+super trait true type unsafe use where while abstract become box do final
+macro override priv typeof unsized virtual yield try
+
+[types]
+bool char str usize isize u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64
+String Vec Option Result Box HashMap HashSet Rc Arc Mutex Cell RefCell

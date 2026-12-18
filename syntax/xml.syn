@@ -1,0 +1,17 @@
+[language]
+name=XML
+extensions=xml,csproj,svg,config,resx
+line_comment=
+block_start=<!--
+block_end=-->
+string_quote="
+char_quote='
+preprocessor=
+markup=1
+
+[keywords]
+xml configuration project PropertyGroup ItemGroup PackageReference Reference
+version encoding
+
+[types]
+id name version type value key Include Exclude xmlns
