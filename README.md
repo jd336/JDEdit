@@ -4,6 +4,8 @@ A fast, portable, native-Windows text and code editor with local history, an int
 
 JDEdit is written in C against the native Win32 API. It does not require an Electron-style runtime, an installer, a system-wide configuration area, or a cloud account.
 
+![JDEdit interface](docs/screenshot.png)
+
 ## Download
 
 GitHub Releases publish the application executable only:
@@ -69,18 +71,38 @@ syntax\
 
 ## Repository layout
 
-The source repository intentionally keeps a minimal top-level structure:
+The repository includes the application source, runtime resources, build scripts, and documentation images:
 
 ```text
 JDEdit/
 ├─ README.md
 ├─ LICENSE
-├─ lang/
-├─ syntax/
-└─ src/
+├─ assets/       # Application icons and Windows manifest
+├─ docs/         # Documentation images
+├─ lang/         # Language resources
+├─ scripts/      # Build and Windows resource scripts
+├─ syntax/       # External syntax definitions
+└─ src/          # C source code
 ```
 
-Generated binaries, local configuration, cache, build output, screenshots, tests, and local helper scripts are not tracked in this minimal source snapshot.
+Generated binaries, local configuration, cache, build output, and compiled test programs are not tracked.
+
+## Building from source
+
+JDEdit can be built with [TCC](https://bellard.org/tcc/). From the project root, run:
+
+```bat
+scripts\build-tcc.bat
+```
+
+If `tcc.exe` is not in `PATH`, set the `TCC` environment variable first:
+
+```bat
+set TCC=C:\path\to\tcc.exe
+scripts\build-tcc.bat
+```
+
+The build script generates the multi-size icon from `assets/jdeedit-16.png`, `jdeedit-32.png`, and `jdeedit-48.png`, compiles the program, copies language and syntax resources into `dist`, and embeds the icon and manifest into the executable.
 
 ## Configuration
 
