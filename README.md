@@ -24,6 +24,7 @@ syntax\
 - `syntax/`: external syntax definitions. Download the `.syn` files you need and place them in a `syntax` folder next to `JDEdit.exe`.
 - If a resource folder or file is missing, JDEdit falls back to its built-in English interface behavior.
 - `JDEdit.ini`, local history, cache, and runtime-generated data are created beside the executable and are not distributed in the repository.
+- Portable development toolchain (10 green tools, with a separate README): [Quark Netdisk](https://pan.quark.cn/s/4704ac22864d) — extraction code: `RTBT`.
 
 ## Features
 
