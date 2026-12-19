@@ -140,7 +140,7 @@ scripts\build-tcc.bat
 
 如果 JDEdit 对你有帮助，可通过以下地址捐助：
 
-<https://jd336.github.io/donate/>
+<https://jd336.github.io/donate/?project=JDEdit>
 
 ## 许可证
 

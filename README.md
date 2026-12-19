@@ -140,7 +140,7 @@ Clearing the cache may remove local snapshots that have not been committed to an
 
 If JDEdit is useful to you, donation options are available at:
 
-<https://jd336.github.io/donate/>
+<https://jd336.github.io/donate/?project=JDEdit>
 
 ## License
 

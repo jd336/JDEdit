@@ -3511,7 +3511,7 @@ static void OpenDonatePage(void)
     JShellExecuteAFn shellExecute;
 
     IniStr("Help", "DonateURL",
-           "https://jd336.github.io/donate/", url, sizeof(url));
+           "https://jd336.github.io/donate/?project=JDEdit", url, sizeof(url));
     wsprintfA(message,
               Tr("donate.text",
                  "Thank you for using JDEdit.\r\n\r\nDonation page:\r\n%s\r\n\r\nOpen it in your browser?"),
