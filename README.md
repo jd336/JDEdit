@@ -31,8 +31,12 @@ syntax\
 ### Editing
 
 - Multi-tab editing with save-state feedback.
+- Tab character insertion in the editor.
+- Find and replace panel with next/previous navigation, match highlighting, case-sensitive option, and regular expression search.
+- Built-in JSON formatting for the current file via the Edit menu.
 - UTF-8, UTF-8 BOM, ANSI, and UTF-16 LE encodings.
 - CRLF, LF, and CR line endings.
+- Large-file streaming mode for files over 4 MB; tested with files up to 300 MB.
 - Adjustable font size and word wrap.
 - Word wrap is enabled by default for prose and general text files; source-code and engineering files keep horizontal scrolling for predictable navigation.
 - Status bar showing cursor position, character count, file type, encoding, line ending, and save state.

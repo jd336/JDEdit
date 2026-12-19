@@ -30,7 +30,7 @@ WINBASEAPI int WINAPI GetLocaleInfoA(LCID Locale, DWORD LCType,
 /* JDEdit keeps text as UTF-8 internally (the process manifest declares the
    UTF-8 active code page). The "ANSI" file encoding therefore maps to the
    operating system's legacy ANSI code page, e.g. CP936/GBK on Chinese Windows. */
-static UINT SystemAnsiCodePage(void)
+UINT JSystemAnsiCodePage(void)
 {
     char buf[16];
     int cp;
@@ -259,7 +259,7 @@ char *JDecodeToAnsi(const unsigned char *data, DWORD size, int encoding)
     }
 
     if (encoding == JENC_ANSI) {
-        UINT cp = SystemAnsiCodePage();
+        UINT cp = JSystemAnsiCodePage();
         wideLen = MultiByteToWideChar(cp, 0, (const char *)data, (int)size,
                                       NULL, 0);
         if (wideLen <= 0) {
@@ -418,7 +418,7 @@ unsigned char *JEncodeFromAnsi(const char *text, int encoding,
     textLen = (int)strlen(eolText);
 
     if (encoding == JENC_ANSI) {
-        UINT cp = SystemAnsiCodePage();
+        UINT cp = JSystemAnsiCodePage();
         wideLen = MultiByteToWideChar(CP_UTF8, 0, eolText, textLen, NULL, 0);
         if (wideLen > 0) {
             wide = (wchar_t *)malloc((size_t)wideLen * sizeof(wchar_t));

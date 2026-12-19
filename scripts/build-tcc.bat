@@ -30,10 +30,13 @@ if not "%ERRORLEVEL%"=="0" (
   "%ROOT%\src\jutil.c" ^
   "%ROOT%\src\markdown.c" ^
   "%ROOT%\src\runner.c" ^
+  "%ROOT%\src\term.c" ^
   "%ROOT%\src\history.c" ^
   "%ROOT%\src\highlight.c" ^
   "%ROOT%\src\menuskin.c" ^
   "%ROOT%\src\sha256.c" ^
+  "%ROOT%\src\jregex.c" ^
+  "%ROOT%\src\jsonfmt.c" ^
   "%ROOT%\src\compat\comdlg32.def" ^
   "%ROOT%\src\compat\comctl32.def" ^
   -o "%OUT%\JDEdit.exe"
@@ -53,6 +56,13 @@ copy /Y "%ROOT%\syntax\*.syn" "%OUT%\syntax\" >nul
   -Exe "%OUT%\JDEdit.exe"
 if not "%ERRORLEVEL%"=="0" (
   echo Resource embedding FAILED: %ERRORLEVEL%
+  exit /b %ERRORLEVEL%
+)
+
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass ^
+  -File "%ROOT%\scripts\set-large-address-aware.ps1" -Exe "%OUT%\JDEdit.exe"
+if not "%ERRORLEVEL%"=="0" (
+  echo LAA patch FAILED: %ERRORLEVEL%
   exit /b %ERRORLEVEL%
 )
 

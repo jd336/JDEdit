@@ -261,6 +261,54 @@ static void CopyPrimaryLanguage(const char *language, char *primary, size_t n)
     primary[i] = '\0';
 }
 
+static BOOL TryLanguagePrefix(const char *langDir, const char *primary,
+                              BOOL reset)
+{
+    char pattern[LANG_PATH_SIZE];
+    char full[LANG_PATH_SIZE];
+    char code[LANG_NAME_SIZE];
+    WIN32_FIND_DATAA fd;
+    HANDLE hFind;
+    BOOL loaded = FALSE;
+
+    if (primary == NULL || primary[0] == '\0') {
+        return FALSE;
+    }
+
+    wsprintfA(pattern, "%s\\%s_*.ini", langDir, primary);
+    hFind = FindFirstFileA(pattern, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return FALSE;
+    }
+
+    do {
+        const char *dot;
+        size_t len;
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            continue;
+        }
+        dot = strrchr(fd.cFileName, '.');
+        if (dot == NULL) {
+            continue;
+        }
+        len = (size_t)(dot - fd.cFileName);
+        if (len == 0 || len >= sizeof(code)) {
+            continue;
+        }
+        memcpy(code, fd.cFileName, len);
+        code[len] = '\0';
+        wsprintfA(full, "%s\\%s", langDir, fd.cFileName);
+        if (LoadLanguageFile(full, code, reset)) {
+            loaded = TRUE;
+            break;
+        }
+    } while (FindNextFileA(hFind, &fd));
+
+    FindClose(hFind);
+    return loaded;
+}
+
 static void MakeSystemLanguage(char *language, size_t n)
 {
     char isoLang[16];
@@ -333,28 +381,45 @@ static BOOL TryLanguageName(const char *langDir, const char *name,
         }
     }
 
+    {
+        char primary[LANG_NAME_SIZE];
+        CopyPrimaryLanguage(name, primary, sizeof(primary));
+        if (primary[0] != '\0' &&
+            strcmp(primary, name) != 0 &&
+            TryLanguagePrefix(langDir, primary, reset)) {
+            return TRUE;
+        }
+    }
+
     return FALSE;
 }
 
 static void CanonicalLanguageCode(char *out, size_t n, const char *name)
 {
+    char temp[LANG_NAME_SIZE];
     size_t i;
 
     if (n == 0) return;
-    out[0] = '\0';
-    if (name == NULL) return;
-
-    strncpy(out, name, n - 1);
-    out[n - 1] = '\0';
-    for (i = 0; out[i] != '\0'; ++i) {
-        if (out[i] == '-') out[i] = '_';
+    if (name == NULL) {
+        out[0] = '\0';
+        return;
     }
+
+    strncpy(temp, name, sizeof(temp) - 1);
+    temp[sizeof(temp) - 1] = '\0';
+    for (i = 0; temp[i] != '\0'; ++i) {
+        if (temp[i] == '-') temp[i] = '_';
+    }
+
+    strncpy(out, temp, n - 1);
+    out[n - 1] = '\0';
 }
 
 void I18n_Init(const char *exeDir, const char *forcedLanguage)
 {
     char langDir[LANG_PATH_SIZE];
     char systemLanguage[LANG_NAME_SIZE];
+    char systemCanonical[LANG_NAME_SIZE];
     char requested[LANG_NAME_SIZE];
     char primary[LANG_NAME_SIZE];
     BOOL hasBase;
@@ -379,39 +444,33 @@ void I18n_Init(const char *exeDir, const char *forcedLanguage)
     if (forcedLanguage != NULL && forcedLanguage[0] != '\0') {
         CanonicalLanguageCode(requested, sizeof(requested), forcedLanguage);
         if (TryLanguageName(langDir, requested, !hasBase)) {
-            lstrcpynA(g_language, requested, sizeof(g_language));
             return;
         }
         CopyPrimaryLanguage(requested, primary, sizeof(primary));
         if (primary[0] != '\0' &&
             TryLanguageName(langDir, primary, FALSE)) {
-            lstrcpynA(g_language, requested, sizeof(g_language));
             return;
         }
     }
 
+    /* No explicit language configured (or the configured one is missing):
+       follow the operating system's display language. */
     MakeSystemLanguage(systemLanguage, sizeof(systemLanguage));
-    CanonicalLanguageCode(systemLanguage, sizeof(systemLanguage),
+    CanonicalLanguageCode(systemCanonical, sizeof(systemCanonical),
                           systemLanguage);
-    if (requested[0] == '\0')
-        lstrcpynA(requested, systemLanguage, sizeof(requested));
 
-    if (TryLanguageName(langDir, systemLanguage, FALSE)) {
-        lstrcpynA(g_language, requested, sizeof(g_language));
-        return;
+    if (systemCanonical[0] != '\0') {
+        if (TryLanguageName(langDir, systemCanonical, !hasBase)) {
+            return;
+        }
+        CopyPrimaryLanguage(systemCanonical, primary, sizeof(primary));
+        if (primary[0] != '\0' &&
+            TryLanguageName(langDir, primary, FALSE)) {
+            return;
+        }
     }
 
-    CopyPrimaryLanguage(systemLanguage, primary, sizeof(primary));
-    if (primary[0] != '\0' &&
-        TryLanguageName(langDir, primary, FALSE)) {
-        lstrcpynA(g_language, requested, sizeof(g_language));
-        return;
-    }
-
-    if (hasBase)
-        strcpy(g_language, requested[0] ? requested : "en_US");
-    else
-        strcpy(g_language, "en_US");
+    strcpy(g_language, "en_US");
 }
 
 const char *I18n_T(const char *key, const char *fallback)

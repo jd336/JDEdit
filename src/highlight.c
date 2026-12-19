@@ -22,6 +22,17 @@
 #define CFM_COLOR 0x40000000
 #endif
 
+#ifndef CP_UTF8
+#define CP_UTF8 65001U
+#endif
+
+WINBASEAPI int WINAPI MultiByteToWideChar(UINT CodePage, DWORD dwFlags,
+    LPCCH lpMultiByteStr, int cbMultiByte, LPWSTR lpWideCharStr,
+    int cchWideChar);
+WINBASEAPI int WINAPI WideCharToMultiByte(UINT CodePage, DWORD dwFlags,
+    LPCWCH lpWideCharStr, int cchWideChar, LPSTR lpMultiByteStr,
+    int cbMultiByte, LPCCH lpDefaultChar, LPBOOL lpUsedDefaultChar);
+
 #define MAX_WORDS 512
 #define WORD_LEN 40
 #define SYN_PATH_LEN MAX_PATH
@@ -41,6 +52,8 @@ typedef struct {
     char types[MAX_WORDS][WORD_LEN];
 } SyntaxDef;
 
+/* CHARFORMATW / CHARFORMAT2W compatible layout. RichEdit 4.1 is a Unicode
+   control, so ANSI CHARFORMAT must never be sent to it. */
 typedef struct {
     UINT cbSize;
     DWORD dwMask;
@@ -50,13 +63,81 @@ typedef struct {
     COLORREF crTextColor;
     BYTE bCharSet;
     BYTE bPitchAndFamily;
-    char szFaceName[32];
-} JCharFormat;
+    WCHAR szFaceName[32];
+} JCharFormatW;
 
 static char g_exeDir[MAX_PATH] = "";
 static char g_loadedLang[32] = "";
 static SyntaxDef g_syntax;
 static HMODULE g_riched = NULL;
+static int *g_b2w = NULL;
+
+static char *GetEditorTextUtf8(HWND edit)
+{
+    int wlen, bytes, got;
+    WCHAR *wbuf;
+    char *out;
+
+    if (!edit || !IsWindow(edit)) return NULL;
+    wlen = (int)SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0);
+    if (wlen < 0) wlen = 0;
+    wbuf = (WCHAR *)malloc(((size_t)wlen + 1) * sizeof(WCHAR));
+    if (!wbuf) return NULL;
+    wbuf[0] = 0;
+    if (wlen > 0) {
+        got = (int)SendMessageW(edit, WM_GETTEXT, (WPARAM)(wlen + 1),
+                                (LPARAM)wbuf);
+        if (got < 0) got = 0;
+        if (got > wlen) got = wlen;
+        wlen = got;
+    }
+    wbuf[wlen] = 0;
+    bytes = WideCharToMultiByte(CP_UTF8, 0, wbuf, wlen, NULL, 0, NULL, NULL);
+    if (bytes < 0) bytes = 0;
+    out = (char *)malloc((size_t)bytes + 1);
+    if (out) {
+        if (bytes > 0)
+            WideCharToMultiByte(CP_UTF8, 0, wbuf, wlen, out, bytes, NULL, NULL);
+        out[bytes] = '\0';
+    }
+    free(wbuf);
+    return out;
+}
+
+/* Map each UTF-8 byte boundary to a UTF-16 code-unit offset. RichEdit 4.1
+   positions selections in UTF-16 units while the syntax scanner walks UTF-8. */
+static int *BuildUtf8WideMap(const char *text, int len)
+{
+    int *map = (int *)malloc(((size_t)len + 1) * sizeof(int));
+    int bi = 0, wi = 0;
+
+    if (!map) return NULL;
+    while (bi < len) {
+        unsigned char b = (unsigned char)text[bi];
+        int seq = 1, units = 1, k;
+
+        if (b >= 0xC2 && b <= 0xDF && bi + 1 < len &&
+            ((unsigned char)text[bi + 1] & 0xC0) == 0x80) {
+            seq = 2;
+        } else if (b >= 0xE0 && b <= 0xEF && bi + 2 < len &&
+                   ((unsigned char)text[bi + 1] & 0xC0) == 0x80 &&
+                   ((unsigned char)text[bi + 2] & 0xC0) == 0x80) {
+            seq = 3;
+        } else if (b >= 0xF0 && b <= 0xF4 && bi + 3 < len &&
+                   ((unsigned char)text[bi + 1] & 0xC0) == 0x80 &&
+                   ((unsigned char)text[bi + 2] & 0xC0) == 0x80 &&
+                   ((unsigned char)text[bi + 3] & 0xC0) == 0x80) {
+            seq = 4;
+            units = 2;
+        }
+        for (k = 0; k < seq && bi + k <= len; ++k)
+            map[bi + k] = wi;
+        bi += seq;
+        wi += units;
+    }
+    map[len] = wi;
+    return map;
+}
 
 static BOOL FileExists(const char *path)
 {
@@ -302,14 +383,17 @@ static COLORREF TokenColor(int kind, BOOL dark)
 
 static void ColorRange(HWND edit, int start, int end, COLORREF color)
 {
-    JCharFormat cf;
-    if (end <= start) return;
-    SendMessageA(edit, EM_SETSEL, (WPARAM)start, (LPARAM)end);
+    JCharFormatW cf;
+    int ws = g_b2w ? g_b2w[start] : start;
+    int we = g_b2w ? g_b2w[end] : end;
+
+    if (we <= ws) return;
+    SendMessageW(edit, EM_SETSEL, (WPARAM)ws, (LPARAM)we);
     ZeroMemory(&cf, sizeof(cf));
     cf.cbSize = sizeof(cf);
     cf.dwMask = CFM_COLOR;
     cf.crTextColor = color;
-    SendMessageA(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+    SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
 }
 
 static const char *LanguageForPath(const char *path)
@@ -406,44 +490,57 @@ void Highlight_Apply(HWND edit, const char *path, BOOL darkMode)
     const char *lang;
     char *text;
     int len, i;
+    LONG textLen;
     DWORD selStart = 0, selEnd = 0;
     int firstLine = 0;
-    JCharFormat cf;
+    JCharFormatW cf;
     COLORREF bg, fg;
     BOOL hasSyntax;
+    BOOL skipAllFormat;
 
     if (!edit || !IsWindow(edit)) return;
 
     lang = LanguageForPath(path);
     hasSyntax = lang[0] && LoadSyntax(lang);
+    textLen = (LONG)SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0);
+    skipAllFormat = (textLen > 4000000L);
 
     bg = darkMode ? RGB(30, 30, 30) : RGB(255, 255, 255);
     fg = TokenColor(0, darkMode);
-    SendMessageA(edit, EM_SETBKGNDCOLOR, 0, (LPARAM)bg);
+    SendMessageW(edit, EM_SETBKGNDCOLOR, 0, (LPARAM)bg);
 
     ZeroMemory(&cf, sizeof(cf));
     cf.cbSize = sizeof(cf);
     cf.dwMask = CFM_COLOR;
     cf.crTextColor = fg;
-    SendMessageA(edit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
+    if (!skipAllFormat) {
+        SendMessageW(edit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
+    }
     /* Keep caret/typing formatting consistent after a theme switch. */
-    SendMessageA(edit, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
+    SendMessageW(edit, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
 
-    if (!hasSyntax) {
+    if (!hasSyntax || textLen > MAX_HIGHLIGHT_CHARS) {
         InvalidateRect(edit, NULL, TRUE);
         return;
     }
 
-    len = GetWindowTextLengthA(edit);
-    if (len <= 0 || len > MAX_HIGHLIGHT_CHARS) return;
-
-    text = (char *)malloc((size_t)len + 1);
+    text = GetEditorTextUtf8(edit);
     if (!text) return;
-    GetWindowTextA(edit, text, len + 1);
+    len = (int)strlen(text);
+    if (len <= 0 || len > MAX_HIGHLIGHT_CHARS) {
+        free(text);
+        return;
+    }
 
-    SendMessageA(edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
-    firstLine = (int)SendMessageA(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
-    SendMessageA(edit, WM_SETREDRAW, FALSE, 0);
+    g_b2w = BuildUtf8WideMap(text, len);
+    if (!g_b2w) {
+        free(text);
+        return;
+    }
+
+    SendMessageW(edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+    firstLine = (int)SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    SendMessageW(edit, WM_SETREDRAW, FALSE, 0);
 
     i = 0;
     {
@@ -555,11 +652,13 @@ void Highlight_Apply(HWND edit, const char *path, BOOL darkMode)
         }
     }
 
-    SendMessageA(edit, EM_SETSEL, selStart, selEnd);
-    SendMessageA(edit, EM_LINESCROLL, 0,
-                 firstLine - (int)SendMessageA(edit, EM_GETFIRSTVISIBLELINE, 0, 0));
-    SendMessageA(edit, WM_SETREDRAW, TRUE, 0);
+    SendMessageW(edit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
+    SendMessageW(edit, EM_LINESCROLL, 0,
+                 (LPARAM)(firstLine -
+                          (int)SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0)));
+    SendMessageW(edit, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(edit, NULL, TRUE);
+    g_b2w = NULL;
     free(text);
 }
 
@@ -574,9 +673,11 @@ void Highlight_Init(const char *exeDir)
 
 const char *Highlight_EditorClass(void)
 {
+    /* RichEdit 4.1 (msftedit.dll) is a full Unicode control and supports
+       Unicode clipboard data, supplementary characters and syntax colours. */
     if (!g_riched)
-        g_riched = LoadLibraryA("riched32.dll");
+        g_riched = LoadLibraryA("msftedit.dll");
     if (g_riched)
-        return "RICHEDIT";
+        return "RICHEDIT50W";
     return "EDIT";
 }

@@ -15,6 +15,26 @@
 WINBASEAPI int WINAPI MultiByteToWideChar(UINT CodePage, DWORD dwFlags,
                                           LPCSTR lpMultiByteStr, int cbMultiByte,
                                           LPWSTR lpWideCharStr, int cchWideChar);
+WINBASEAPI int WINAPI WideCharToMultiByte(UINT CodePage, DWORD dwFlags,
+                                          LPCWSTR lpWideCharStr, int cchWideChar,
+                                          LPSTR lpMultiByteStr, int cbMultiByte,
+                                          LPCSTR lpDefaultChar,
+                                          LPBOOL lpUsedDefaultChar);
+
+static wchar_t *Utf8ToWideDup(const char *text)
+{
+    int n;
+    wchar_t *wide;
+    if (text == NULL) text = "";
+    n = MultiByteToWideChar(CP_UTF8, 0, text, -1, NULL, 0);
+    if (n <= 0) n = MultiByteToWideChar(CP_ACP, 0, text, -1, NULL, 0);
+    if (n <= 0) return NULL;
+    wide = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    if (!wide) return NULL;
+    if (!MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, n))
+        MultiByteToWideChar(CP_ACP, 0, text, -1, wide, n);
+    return wide;
+}
 
 #define WM_USER_LOCAL 0x0400
 #define EM_STREAMIN (WM_USER_LOCAL + 73)
@@ -457,24 +477,23 @@ HWND MDPreviewCreate(HINSTANCE hInst, HWND parent, int id)
     HWND hwnd;
 
     if (g_riched == NULL) {
-        g_riched = LoadLibraryA("riched20.dll");
+        g_riched = LoadLibraryA("msftedit.dll");
     }
 
     if (g_riched != NULL) {
-        hwnd = CreateWindowExA(
-            0, "RICHEDIT20A", "",
+        hwnd = CreateWindowExW(
+            0, L"RICHEDIT50W", L"Markdown preview",
             WS_CHILD_LOCAL | WS_VSCROLL | ES_MULTILINE |
             ES_AUTOVSCROLL | ES_READONLY,
             0, 0, 100, 100, parent, (HMENU)(INT_PTR)id, hInst, NULL);
         if (hwnd != NULL) {
-            SendMessageA(hwnd, WM_SETTEXT, 0,
-                         (LPARAM)"Markdown preview");
             return hwnd;
         }
+        g_riched = NULL; /* fall back to plain EDIT and stay there */
     }
 
-    hwnd = CreateWindowExA(
-        0, "EDIT", "",
+    hwnd = CreateWindowExW(
+        0, L"EDIT", L"Markdown preview",
         WS_CHILD_LOCAL | WS_VSCROLL | ES_MULTILINE |
         ES_AUTOVSCROLL | ES_READONLY,
         0, 0, 100, 100, parent, (HMENU)(INT_PTR)id, hInst, NULL);
@@ -487,20 +506,25 @@ void MDPreviewRender(HWND preview, const char *text, BOOL dark)
     EditStream es;
     RtfBuf state;
     COLORREF bg = dark ? RGB(30, 30, 30) : RGB(255, 255, 255);
+    wchar_t *wide;
 
     if (preview == NULL) return;
 
-    SendMessageA(preview, EM_SETBKGNDCOLOR, 0, (LPARAM)bg);
+    SendMessageW(preview, EM_SETBKGNDCOLOR, 0, (LPARAM)bg);
 
     if (g_riched == NULL) {
-        SetWindowTextA(preview, text != NULL ? text : "");
+        wide = Utf8ToWideDup(text);
+        SetWindowTextW(preview, wide ? wide : L"");
+        free(wide);
         InvalidateRect(preview, NULL, TRUE);
         return;
     }
 
     rtf = BuildRtf(text, dark);
     if (rtf == NULL) {
-        SetWindowTextA(preview, text != NULL ? text : "");
+        wide = Utf8ToWideDup(text);
+        SetWindowTextW(preview, wide ? wide : L"");
+        free(wide);
         return;
     }
 
@@ -514,10 +538,10 @@ void MDPreviewRender(HWND preview, const char *text, BOOL dark)
     es.callback = RtfStreamCallback;
 
     /* Replace the whole preview every time so edits on the left stay in sync. */
-    SetWindowTextA(preview, "");
-    SendMessageA(preview, EM_STREAMIN, SF_RTF, (LPARAM)&es);
-    SendMessageA(preview, EM_SETSEL, 0, 0);
-    SendMessageA(preview, WM_VSCROLL, SB_TOP, 0);
+    SetWindowTextW(preview, L"");
+    SendMessageW(preview, EM_STREAMIN, SF_RTF, (LPARAM)&es);
+    SendMessageW(preview, EM_SETSEL, 0, 0);
+    SendMessageW(preview, WM_VSCROLL, SB_TOP, 0);
 
     free(rtf);
 }

@@ -22,6 +22,7 @@ enum {
 
 DWORD JReadFileBytes(const char *path, unsigned char **outData);
 BOOL JWriteFileBytes(const char *path, const unsigned char *data, DWORD size);
+UINT JSystemAnsiCodePage(void);
 
 int JDetectEncoding(const unsigned char *data, DWORD size);
 char *JDecodeToAnsi(const unsigned char *data, DWORD size, int encoding);

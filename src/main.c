@@ -12,12 +12,19 @@
 #ifndef CP_UTF8
 #define CP_UTF8 65001U
 #endif
+#ifndef CP_ACP
+#define CP_ACP 0U
+#endif
+#ifndef CP_OEMCP
+#define CP_OEMCP 1U
+#endif
 WINBASEAPI int WINAPI MultiByteToWideChar(UINT CodePage, DWORD dwFlags,
     LPCCH lpMultiByteStr, int cbMultiByte, LPWSTR lpWideCharStr,
     int cchWideChar);
 WINBASEAPI int WINAPI WideCharToMultiByte(UINT CodePage, DWORD dwFlags,
     LPCWCH lpWideCharStr, int cchWideChar, LPSTR lpMultiByteStr,
     int cbMultiByte, LPCCH lpDefaultChar, LPBOOL lpUsedDefaultChar);
+WINBASEAPI BOOL WINAPI IsDBCSLeadByteEx(UINT CodePage, BYTE TestChar);
 
 /* Owner-drawn controls keep UTF-8 text internally. GDI DrawTextA does not
    reliably use a UTF-8 active code page, so widen explicitly for every label. */
@@ -51,10 +58,218 @@ static void DrawTextUtf8(HDC dc, const char *text, int len, RECT *rc, UINT flags
 #include "jutil.h"
 #include "markdown.h"
 #include "runner.h"
+#include "term.h"
 #include "history.h"
 #include "highlight.h"
 #include "menuskin.h"
 #include "icon_data.h"
+#include "jregex.h"
+#include "jsonfmt.h"
+
+static WCHAR *Utf8ToWideAlloc(const char *text, int len)
+{
+    int wn;
+    WCHAR *wide;
+    if (text == NULL) text = "";
+    if (len < 0) len = (int)strlen(text);
+    wn = MultiByteToWideChar(CP_UTF8, 0, text, len, NULL, 0);
+    if (wn <= 0) wn = MultiByteToWideChar(CP_ACP, 0, text, len, NULL, 0);
+    if (wn <= 0) wn = 0;
+    wide = (WCHAR *)malloc(((size_t)wn + 1) * sizeof(WCHAR));
+    if (!wide) return NULL;
+    if (wn > 0) {
+        if (!MultiByteToWideChar(CP_UTF8, 0, text, len, wide, wn))
+            MultiByteToWideChar(CP_ACP, 0, text, len, wide, wn);
+    }
+    wide[wn] = 0;
+    return wide;
+}
+
+static char *WideToUtf8Alloc(const WCHAR *wide, int len)
+{
+    int bytes;
+    char *out;
+    if (wide == NULL) wide = L"";
+    if (len < 0) len = (int)lstrlenW(wide);
+    bytes = WideCharToMultiByte(CP_UTF8, 0, wide, len, NULL, 0, NULL, NULL);
+    if (bytes < 0) bytes = 0;
+    out = (char *)malloc((size_t)bytes + 1);
+    if (!out) return NULL;
+    if (bytes > 0)
+        WideCharToMultiByte(CP_UTF8, 0, wide, len, out, bytes, NULL, NULL);
+    out[bytes] = '\0';
+    return out;
+}
+
+/* All document editors are RichEdit 4.1 Unicode controls. The rest of JDEdit
+   works with UTF-8 byte strings, so every editor boundary converts here. */
+static char *EditorGetTextUtf8(HWND edit)
+{
+    int wlen, got;
+    WCHAR *wbuf;
+    char *out;
+    if (!edit || !IsWindow(edit)) return NULL;
+    wlen = (int)SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0);
+    if (wlen < 0) wlen = 0;
+    wbuf = (WCHAR *)malloc(((size_t)wlen + 1) * sizeof(WCHAR));
+    if (!wbuf) return NULL;
+    wbuf[0] = 0;
+    if (wlen > 0) {
+        got = (int)SendMessageW(edit, WM_GETTEXT, (WPARAM)(wlen + 1),
+                                (LPARAM)wbuf);
+        if (got < 0) got = 0;
+        if (got > wlen) got = wlen;
+        wlen = got;
+    }
+    wbuf[wlen] = 0;
+    out = WideToUtf8Alloc(wbuf, wlen);
+    free(wbuf);
+    return out;
+}
+
+static WCHAR *EditorGetTextWide(HWND edit, int *outLen)
+{
+    int wlen, got;
+    WCHAR *wbuf;
+    if (outLen) *outLen = 0;
+    if (!edit || !IsWindow(edit)) {
+        wbuf = (WCHAR *)malloc(sizeof(WCHAR));
+        if (wbuf) wbuf[0] = 0;
+        return wbuf;
+    }
+    wlen = (int)SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0);
+    if (wlen < 0) wlen = 0;
+    wbuf = (WCHAR *)malloc(((size_t)wlen + 1) * sizeof(WCHAR));
+    if (!wbuf) return NULL;
+    wbuf[0] = 0;
+    if (wlen > 0) {
+        got = (int)SendMessageW(edit, WM_GETTEXT, (WPARAM)(wlen + 1),
+                                (LPARAM)wbuf);
+        if (got < 0) got = 0;
+        if (got > wlen) got = wlen;
+        wlen = got;
+    }
+    wbuf[wlen] = 0;
+    /* RichEdit stores each paragraph break as a single character and uses
+       that count for EM_SETSEL/character formatting, while WM_GETTEXT expands
+       breaks to CRLF. Normalize back to one L'\n' per paragraph so offsets
+       computed from this buffer match RichEdit character positions. */
+    {
+        int r = 0, w = 0;
+        while (r < wlen) {
+            WCHAR ch = wbuf[r++];
+            if (ch == L'\r') {
+                if (r < wlen && wbuf[r] == L'\n') ++r;
+                wbuf[w++] = L'\n';
+            } else {
+                wbuf[w++] = ch;
+            }
+        }
+        wbuf[w] = 0;
+        wlen = w;
+    }
+    if (outLen) *outLen = wlen;
+    return wbuf;
+}
+
+static void EditorSetTextUtf8(HWND edit, const char *utf8)
+{
+    WCHAR *wide;
+    if (!edit || !IsWindow(edit)) return;
+    wide = Utf8ToWideAlloc(utf8 ? utf8 : "", -1);
+    if (!wide) return;
+    SendMessageW(edit, WM_SETTEXT, 0, (LPARAM)wide);
+    SendMessageW(edit, EM_SETMODIFY, FALSE, 0);
+    free(wide);
+}
+
+static void EditorSetTextWide(HWND edit, const WCHAR *wide)
+{
+    if (!edit || !IsWindow(edit)) return;
+    SendMessageW(edit, WM_SETTEXT, 0, (LPARAM)(wide ? wide : L""));
+    SendMessageW(edit, EM_SETMODIFY, FALSE, 0);
+}
+
+static WCHAR *ControlGetTextWide(HWND hwnd, int *outLen)
+{
+    int n;
+    WCHAR *buf;
+    if (outLen) *outLen = 0;
+    if (!hwnd || !IsWindow(hwnd)) return NULL;
+    n = (int)SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0);
+    if (n < 0) n = 0;
+    buf = (WCHAR *)malloc(((size_t)n + 2) * sizeof(WCHAR));
+    if (!buf) return NULL;
+    buf[0] = 0;
+    if (n > 0) GetWindowTextW(hwnd, buf, n + 1);
+    buf[n] = 0;
+    if (outLen) *outLen = (int)lstrlenW(buf);
+    return buf;
+}
+
+static void ControlSetTextUtf8(HWND hwnd, const char *utf8)
+{
+    WCHAR *wide;
+    if (!hwnd || !IsWindow(hwnd)) return;
+    wide = Utf8ToWideAlloc(utf8 ? utf8 : "", -1);
+    if (!wide) return;
+    SetWindowTextW(hwnd, wide);
+    free(wide);
+}
+
+#define IDC_FIND_PANEL 6400
+#define IDC_FIND_EDIT 6401
+#define IDC_FIND_REPLACE_EDIT 6402
+#define IDC_FIND_PREV 6403
+#define IDC_FIND_NEXT 6404
+#define IDC_FIND_TOGGLE 6405
+#define IDC_FIND_REGEX 6406
+#define IDC_FIND_CASE 6407
+#define IDC_FIND_REPLACE 6408
+#define IDC_FIND_REPLACE_ALL 6409
+#define IDC_FIND_CLOSE 6410
+#define IDC_FIND_INFO 6411
+#define FIND_BAR_H 34
+
+static BOOL FindHandleCommand(HWND hwnd, WPARAM wp, LPARAM lp, int code);
+static BOOL FindHandleDrawItem(DRAWITEMSTRUCT *dis);
+static void FindNotifyDocChanged(HWND edit);
+static void FindClearOnEdit(HWND edit);
+static void FindThemeChanged(void);
+static void LayoutFindBar(int W);
+static void FindShow(int expandReplace);
+static void FindCloseBar(void);
+static void FindRefresh(BOOL selectNearest);
+static void FindStep(int dir);
+static void FindReplaceOne(void);
+static void FindReplaceAll(void);
+static void JsonFormatBuiltin(void);
+
+static HWND g_findPanel = NULL;
+static HWND g_findEdit = NULL;
+static HWND g_findReplaceEdit = NULL;
+static HWND g_findPrevBtn = NULL;
+static HWND g_findNextBtn = NULL;
+static HWND g_findToggleBtn = NULL;
+static HWND g_findRegexBtn = NULL;
+static HWND g_findCaseBtn = NULL;
+static HWND g_findReplaceBtn = NULL;
+static HWND g_findReplaceAllBtn = NULL;
+static HWND g_findCloseBtn = NULL;
+static HWND g_findInfo = NULL;
+static BOOL g_findVisible = FALSE;
+static BOOL g_findExpanded = FALSE;
+static BOOL g_findRegex = FALSE;
+static BOOL g_findCaseSensitive = FALSE;
+static WNDPROC g_findEditOldProc = NULL;
+static WNDPROC g_findReplaceEditOldProc = NULL;
+
+typedef struct { int start; int end; } JMatchRange;
+static JMatchRange *g_findMatches = NULL;
+static int g_findCount = 0;
+static int g_findCurrent = -1;
+static BOOL g_findUpdating = FALSE;
+static BOOL g_findStale = FALSE;
 
 #ifndef ODT_TAB
 #define ODT_TAB 101
@@ -62,6 +277,35 @@ static void DrawTextUtf8(HDC dc, const char *text, int len, RECT *rc, UINT flags
 
 #define APP_NAME "JDEdit"
 #define INI_NAME "JDEdit.ini"
+
+/* Files above this size use streaming load/save and skip full-document
+   timer scans and snapshot caching to keep the 32-bit UI responsive. */
+#define LARGE_DOC_THRESHOLD (4u * 1024u * 1024u)
+
+#ifndef EM_GETMODIFY
+#define EM_GETMODIFY 0x00B8
+#endif
+#ifndef EM_SETMODIFY
+#define EM_SETMODIFY 0x00B9
+#endif
+#ifndef EM_GETLIMITTEXT
+#define EM_GETLIMITTEXT (WM_USER + 37)
+#endif
+#ifndef EM_EXLIMITTEXT
+#define EM_EXLIMITTEXT (WM_USER + 53)
+#endif
+#ifndef EM_STREAMIN
+#define EM_STREAMIN (WM_USER + 73)
+#endif
+#ifndef EM_STREAMOUT
+#define EM_STREAMOUT (WM_USER + 74)
+#endif
+#ifndef SF_TEXT
+#define SF_TEXT 0x0001
+#endif
+#ifndef SF_UNICODE
+#define SF_UNICODE 0x0010
+#endif
 
 #define IDC_TAB 1000
 #define IDC_PREVIEW 1001
@@ -100,6 +344,9 @@ static void DrawTextUtf8(HDC dc, const char *text, int len, RECT *rc, UINT flags
 #define ID_EDIT_ZOOM_OUT 2207
 #define ID_EDIT_ZOOM_IN 2208
 #define ID_EDIT_WORD_WRAP 2209
+#define ID_EDIT_FIND 2210
+#define ID_FIND_NEXT 2211
+#define ID_FIND_PREV 2212
 #ifndef EM_SETTARGETDEVICE
 #define EM_SETTARGETDEVICE (WM_USER + 72)
 #endif
@@ -181,6 +428,9 @@ static void DrawTextUtf8(HDC dc, const char *text, int len, RECT *rc, UINT flags
 #ifndef EM_EMPTYUNDOBUFFER
 #define EM_EMPTYUNDOBUFFER (WM_USER + 205)
 #endif
+#ifndef EM_SETUNDOLIMIT
+#define EM_SETUNDOLIMIT (WM_USER + 18)
+#endif
 #ifndef EM_GETSCROLLPOS
 #define EM_GETSCROLLPOS (WM_USER + 221)
 #endif
@@ -222,6 +472,9 @@ typedef struct {
     BOOL mdDirty;
     BOOL markdownMode;
     BOOL restoring;
+    BOOL largeMode;
+    LONG largeTextLen;
+    BOOL largeLenDirty;
     BOOL wrapApplied;
     BOOL historyDirty;
     DWORD lastEditTick;
@@ -245,12 +498,10 @@ static HBRUSH g_consoleBrush;
 static HBRUSH g_editorBrush;
 static HBRUSH g_statusBrush;
 static HBRUSH g_titleBrush;
-static HFONT g_outFont;
 static BOOL g_darkMode;
 static BOOL g_shellMode;
 static char g_lastWorkDir[MAX_PATH];
 static WNDPROC g_oldTabProc;
-static WNDPROC g_oldOutputProc;
 static HBRUSH g_appBrush;
 static HFONT g_monoFont, g_uiFont;
 static HACCEL g_accel;
@@ -819,34 +1070,6 @@ static BOOL IsBinaryFile(const char *path)
     return controls * 10 > (int)readBytes;
 }
 
-static void ResolveTool(const char *configured, const char *exeName,
-                       char *out)
-{
-    char found[MAX_PATH];
-    const char *searchName;
-
-    if (configured && configured[0] &&
-        (strchr(configured, '\\') || strchr(configured, '/'))) {
-        lstrcpynA(out, configured, MAX_PATH);
-        return;
-    }
-
-    if (configured && configured[0] &&
-        GetFileAttributesA(configured) != INVALID_FILE_ATTRIBUTES) {
-        lstrcpynA(out, configured, MAX_PATH);
-        return;
-    }
-
-    searchName = (configured && configured[0]) ? configured : exeName;
-    if (SearchPathA(NULL, searchName, NULL, MAX_PATH, found, NULL)) {
-        lstrcpynA(out, found, MAX_PATH);
-    } else if (configured && configured[0]) {
-        lstrcpynA(out, configured, MAX_PATH);
-    } else {
-        out[0] = '\0';
-    }
-}
-
 static const char *ToolPath(const char *key)
 {
     int i;
@@ -900,7 +1123,10 @@ static void LoadTools(void)
 
     for (i = 0; i < TOOL_COUNT; ++i) {
         IniStr("Tools", g_tools[i].key, "", v, sizeof(v));
-        ResolveTool(v, g_tools[i].exe, g_tools[i].path);
+        if (v[0])
+            lstrcpynA(g_tools[i].path, v, MAX_PATH);
+        else
+            lstrcpynA(g_tools[i].path, g_tools[i].exe, MAX_PATH);
     }
 
     g_fontSize = IniInt("Editor", "FontSize", 0);
@@ -1181,14 +1407,13 @@ static BOOL HistSnapshotEditor(Doc *d)
     const char *parent = "";
 
     if (!d || !d->edit || d->restoring) return FALSE;
+    if (d->largeMode) return FALSE;
 
-    len = GetWindowTextLengthA(d->edit);
-    text = (char *)GlobalAlloc(GPTR, len + 1);
+    text = EditorGetTextUtf8(d->edit);
     if (!text) return FALSE;
-    if (len > 0) GetWindowTextA(d->edit, text, len + 1);
 
     bytes = JEncodeFromAnsi(text, d->encoding, d->eol, &size);
-    GlobalFree(text);
+    free(text);
     if (!bytes) return FALSE;
 
     if (!HistHashData(bytes, size, hash)) {
@@ -1313,8 +1538,8 @@ static void HistRestoreHash(Doc *d, const char *hash)
     normalized = JNormalizeEolToCrlf(decoded ? decoded : "");
 
     d->restoring = TRUE;
-    SetWindowTextA(d->edit, normalized ? normalized : "");
-    SendMessageA(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
+    EditorSetTextUtf8(d->edit, normalized ? normalized : "");
+    SendMessageW(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
     d->restoring = FALSE;
     ApplyEditorHighlight(d->edit, d->path, g_darkMode);
 
@@ -1347,7 +1572,7 @@ static void HistStep(Doc *d, int delta)
 /* Persist the current buffer immediately before keyboard navigation. */
 static void HistCheckpoint(Doc *d)
 {
-    if (!d || d->restoring) return;
+    if (!d || d->restoring || d->largeMode) return;
     /* HistSnapshotEditor is a content-hash no-op when nothing changed. */
     if (HistSnapshotEditor(d)) {
         d->historyDirty = FALSE;
@@ -1573,7 +1798,9 @@ static void ApplyTheme(void)
     InvalidateRect(g_hMain, NULL, TRUE);
     if (g_hTab) InvalidateRect(g_hTab, NULL, TRUE);
     if (g_outTitle) InvalidateRect(g_outTitle, NULL, TRUE);
+    if (g_findVisible) FindThemeChanged();
     if (g_outEdit) {
+        TermSetTheme(g_outEdit, g_darkMode);
         ApplyControlScrollTheme(g_outEdit);
         InvalidateRect(g_outEdit, NULL, TRUE);
     }
@@ -1655,7 +1882,7 @@ static void ApplyEditorWrapState(HWND edit, BOOL wrap)
     BOOL richEdit;
 
     if (!edit || !IsWindow(edit)) return;
-    richEdit = lstrcmpA(Highlight_EditorClass(), "RICHEDIT") == 0;
+    richEdit = lstrcmpA(Highlight_EditorClass(), "EDIT") != 0;
 
     style = GetWindowLongA(edit, GWL_STYLE);
     if (wrap) {
@@ -1666,9 +1893,9 @@ static void ApplyEditorWrapState(HWND edit, BOOL wrap)
     SetWindowLongA(edit, GWL_STYLE, style);
 
     if (richEdit) {
-        SendMessageA(edit, EM_SETOPTIONS,
+        SendMessageW(edit, EM_SETOPTIONS,
                      wrap ? ECOOP_AND : ECOOP_OR,
-                     wrap ? (LPARAM)~ECO_AUTOHSCROLL
+                     wrap ? (LPARAM)(~ECO_AUTOHSCROLL)
                           : (LPARAM)ECO_AUTOHSCROLL);
     }
 
@@ -1727,24 +1954,24 @@ static void RepairActiveEditorScroll(void)
 
     GetClientRect(edit, &rc);
     ZeroMemory(&fmt, sizeof(fmt));
-    if (SendMessageA(edit, EM_GETRECT, 0, (LPARAM)&fmt) &&
+    if (SendMessageW(edit, EM_GETRECT, 0, (LPARAM)&fmt) &&
         (fmt.bottom - fmt.top) < 8 && rc.bottom > 24) {
         RECT full = rc;
-        SendMessageA(edit, EM_SETRECTNP, 0, (LPARAM)&full);
+        SendMessageW(edit, EM_SETRECTNP, 0, (LPARAM)&full);
     }
 
-    SendMessageA(edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
-    caretLine = (int)SendMessageA(edit, EM_LINEFROMCHAR, selStart, 0);
-    first = (int)SendMessageA(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
-    lineCount = (int)SendMessageA(edit, EM_GETLINECOUNT, 0, 0);
+    SendMessageW(edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+    caretLine = (int)SendMessageW(edit, EM_LINEFROMCHAR, (WPARAM)selStart, 0);
+    first = (int)SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    lineCount = (int)SendMessageW(edit, EM_GETLINECOUNT, 0, 0);
 
     if (first < 0 || (lineCount > 0 && first >= lineCount) ||
         (caretLine >= 0 && first > caretLine)) {
-        SendMessageA(edit, EM_SETSEL, selStart, selEnd);
-        SendMessageA(edit, EM_SCROLLCARET, 0, 0);
-        first = (int)SendMessageA(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(edit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
+        SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+        first = (int)SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
         if (caretLine >= 0 && first > caretLine)
-            SendMessageA(edit, EM_LINESCROLL, 0, caretLine - first);
+            SendMessageW(edit, EM_LINESCROLL, 0, (LPARAM)(caretLine - first));
     }
 
     ShowScrollBar(edit, SB_VERT, TRUE);
@@ -1758,6 +1985,7 @@ static void Layout(void)
     int W, H, centerBottom, editorH, editorW;
     int tabY, statusY, outTop = 0;
     int closeX, stopX, clearX;
+    int contentTop = HEADER_H;
     BOOL md;
     int i;
 
@@ -1770,6 +1998,11 @@ static void Layout(void)
 
     statusY = H - STATUS_H;
     tabY = H - BOTTOM_H;
+
+    if (g_findVisible) {
+        contentTop = HEADER_H + (g_findExpanded ? FIND_BAR_H * 2 : FIND_BAR_H);
+        LayoutFindBar(W);
+    }
 
     for (i = 0; i < 4; ++i) {
         int x = 0;
@@ -1792,7 +2025,7 @@ static void Layout(void)
     centerBottom = tabY;
     if (g_outputVisible) {
         outTop = tabY - OUT_PANEL_H;
-        if (outTop < HEADER_H + 40) outTop = HEADER_H + 40;
+        if (outTop < contentTop + 40) outTop = contentTop + 40;
         centerBottom = outTop;
 
         closeX = W - 10 - 64;
@@ -1818,21 +2051,21 @@ static void Layout(void)
         ShowWindow(g_btnClearOut, SW_HIDE);
     }
 
-    editorH = centerBottom - HEADER_H;
+    editorH = centerBottom - contentTop;
     if (editorH < 20) editorH = 20;
     md = ActiveIsMarkdown();
     editorW = md ? W / 2 : W;
 
     for (i = 0; i < g_docCount; ++i) {
         if (g_docs[i].edit)
-            MoveWindow(g_docs[i].edit, 0, HEADER_H,
+            MoveWindow(g_docs[i].edit, 0, contentTop,
                        md && i == g_active ? editorW : W,
                        editorH, TRUE);
     }
 
     if (g_hPreview) {
         if (md) {
-            MoveWindow(g_hPreview, editorW, HEADER_H, W - editorW,
+            MoveWindow(g_hPreview, editorW, contentTop, W - editorW,
                        editorH, TRUE);
             ShowWindow(g_hPreview, SW_SHOW);
         } else {
@@ -1850,6 +2083,10 @@ static void ShowDoc(int idx)
 {
     int i;
     if (idx < 0 || idx >= g_docCount) return;
+    if (g_findVisible && g_active >= 0 && g_active < g_docCount &&
+        g_docs[g_active].edit && g_active != idx) {
+        FindClearOnEdit(g_docs[g_active].edit);
+    }
     for (i = 0; i < g_docCount; ++i)
         ShowWindow(g_docs[i].edit, i == idx ? SW_SHOW : SW_HIDE);
     g_active = idx;
@@ -1860,8 +2097,10 @@ static void ShowDoc(int idx)
     } else {
         ApplyControlScrollTheme(g_docs[idx].edit);
         ApplyEditorWrapState(g_docs[idx].edit, DocWrapEnabled(&g_docs[idx]));
-        ApplyEditorHighlight(g_docs[idx].edit, g_docs[idx].path, g_darkMode);
+        if (!g_docs[idx].largeMode)
+            ApplyEditorHighlight(g_docs[idx].edit, g_docs[idx].path, g_darkMode);
     }
+    if (g_findVisible) FindRefresh(FALSE);
     UpdateTitle();
     ApplyMainMenu();
     SetFocus(g_docs[idx].edit);
@@ -1900,6 +2139,727 @@ static int DefaultEditorFontSize(void)
     return size;
 }
 
+/* ---- Large-file streaming path ---------------------------------------- */
+
+#ifndef EM_SETCHARFORMAT
+#define EM_SETCHARFORMAT (WM_USER + 68)
+#endif
+#ifndef EM_SETBKGNDCOLOR
+#define EM_SETBKGNDCOLOR (WM_USER + 67)
+#endif
+#ifndef SCF_DEFAULT
+#define SCF_DEFAULT 0x0000
+#endif
+#ifndef CFM_COLOR
+#define CFM_COLOR 0x40000000u
+#endif
+
+typedef struct {
+    UINT cbSize;
+    DWORD dwMask;
+    DWORD dwEffects;
+    LONG yHeight;
+    LONG yOffset;
+    COLORREF crTextColor;
+    BYTE bCharSet;
+    BYTE bPitchAndFamily;
+    WCHAR szFaceName[32];
+} JSimpleCharFormatW;
+
+typedef DWORD (CALLBACK *JEditStreamCb)(DWORD_PTR, LPBYTE, LONG, LONG *);
+typedef struct {
+    DWORD_PTR dwCookie;
+    DWORD dwError;
+    JEditStreamCb pfnCallback;
+} JEditStream;
+
+#define STREAM_CHUNK 65536
+
+static BOOL JGetFileSizeDWord(const char *path, DWORD *outSize)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!path || !outSize) return FALSE;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return FALSE;
+    if (fad.nFileSizeHigh != 0) return FALSE;
+    *outSize = fad.nFileSizeLow;
+    return TRUE;
+}
+
+typedef struct {
+    unsigned char buf[4];
+    int count;
+    int need;
+} JUtf8Scan;
+
+static BOOL JUtf8Feed(JUtf8Scan *u, unsigned char b)
+{
+    if (u->count == 0) {
+        if (b < 0x80) return TRUE;
+        if (b >= 0xC2 && b <= 0xDF) { u->need = 2; }
+        else if (b >= 0xE0 && b <= 0xEF) { u->need = 3; }
+        else if (b >= 0xF0 && b <= 0xF4) { u->need = 4; }
+        else return FALSE;
+        u->buf[0] = b;
+        u->count = 1;
+        return TRUE;
+    }
+    if (b < 0x80 || b > 0xBF) return FALSE;
+    if (u->count == 1) {
+        unsigned char b0 = u->buf[0];
+        if (b0 == 0xE0 && b < 0xA0) return FALSE;
+        if (b0 == 0xED && b > 0x9F) return FALSE;
+        if (b0 == 0xF0 && b < 0x90) return FALSE;
+        if (b0 == 0xF4 && b > 0x8F) return FALSE;
+    }
+    u->buf[u->count++] = b;
+    if (u->count >= u->need) {
+        u->count = 0;
+        u->need = 0;
+    }
+    return TRUE;
+}
+
+static BOOL LargeDetectFile(const char *path, int *outEnc, int *outEol,
+                            DWORD *outBomOffset)
+{
+    HANDLE h;
+    unsigned char head[3];
+    DWORD got = 0, bom = 0;
+    BOOL hadBom = FALSE, readOk = TRUE;
+    int enc = JENC_UTF8;
+    DWORD crlf = 0, lf = 0, cr = 0;
+    BOOL prevCR = FALSE;
+    BOOL utf8ok = TRUE;
+    JUtf8Scan u;
+
+    ZeroMemory(&u, sizeof(u));
+    if (outEnc) *outEnc = JENC_UTF8;
+    if (outEol) *outEol = JEOL_CRLF;
+    if (outBomOffset) *outBomOffset = 0;
+
+    h = CreateFileA(path, GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+
+    if (!ReadFile(h, head, 3, &got, NULL)) readOk = FALSE;
+    if (readOk) {
+        if (got >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF) {
+            enc = JENC_UTF8_BOM; bom = 3; hadBom = TRUE;
+        } else if (got >= 2 && head[0] == 0xFF && head[1] == 0xFE) {
+            enc = JENC_UTF16LE; bom = 2; hadBom = TRUE;
+        }
+        if (SetFilePointer(h, (LONG)bom, NULL, FILE_BEGIN) ==
+                INVALID_SET_FILE_POINTER &&
+            GetLastError() != NO_ERROR)
+            readOk = FALSE;
+    }
+
+    if (readOk) {
+        unsigned char *buf = (unsigned char *)malloc(STREAM_CHUNK);
+        unsigned char carry = 0;
+        BOOL hasCarry = FALSE;
+        if (!buf) {
+            CloseHandle(h);
+            return FALSE;
+        }
+        for (;;) {
+            DWORD n = 0, i;
+            if (!ReadFile(h, buf, STREAM_CHUNK, &n, NULL)) {
+                readOk = FALSE;
+                break;
+            }
+            if (n == 0) break;
+
+            if (enc == JENC_UTF16LE) {
+                for (i = 0; i < n; ++i) {
+                    WCHAR ch;
+                    if (!hasCarry) {
+                        carry = buf[i];
+                        hasCarry = TRUE;
+                        continue;
+                    }
+                    ch = (WCHAR)(carry | ((WCHAR)buf[i] << 8));
+                    hasCarry = FALSE;
+                    if (prevCR) {
+                        if (ch == L'\n') { ++crlf; prevCR = FALSE; continue; }
+                        ++cr; prevCR = FALSE;
+                    }
+                    if (ch == L'\r') prevCR = TRUE;
+                    else if (ch == L'\n') ++lf;
+                }
+            } else {
+                for (i = 0; i < n; ++i) {
+                    unsigned char b = buf[i];
+                    if (!hadBom && utf8ok && !JUtf8Feed(&u, b)) utf8ok = FALSE;
+                    if (prevCR) {
+                        if (b == '\n') { ++crlf; prevCR = FALSE; continue; }
+                        ++cr; prevCR = FALSE;
+                    }
+                    if (b == '\r') prevCR = TRUE;
+                    else if (b == '\n') ++lf;
+                }
+            }
+        }
+        free(buf);
+        if (prevCR) ++cr;
+        if (!hadBom) {
+            if (!utf8ok || u.count != 0) enc = JENC_ANSI;
+            else enc = JENC_UTF8;
+        }
+    }
+    CloseHandle(h);
+    if (!readOk) return FALSE;
+
+    if (lf > crlf && lf > cr) *outEol = JEOL_LF;
+    else if (cr > crlf && cr > lf) *outEol = JEOL_CR;
+    else *outEol = JEOL_CRLF;
+    if (outEnc) *outEnc = enc;
+    if (outBomOffset) *outBomOffset = bom;
+    return TRUE;
+}
+
+typedef struct {
+    HANDLE hFile;
+    int encoding;
+    UINT cp;
+    unsigned char raw[STREAM_CHUNK];
+    int rawLen;
+    WCHAR conv[STREAM_CHUNK + 8];
+    WCHAR out[STREAM_CHUNK * 2 + 16];
+    int outPos, outLen;
+    BOOL pendingCR;
+    BOOL eof;
+    BOOL failed;
+    DWORD totalChars;
+} StreamInState;
+
+static BOOL StreamInRefill(StreamInState *s)
+{
+    for (;;) {
+        int proc, wn = 0, i, o = 0;
+        DWORD got = 0;
+
+        if (s->eof && s->rawLen == 0) {
+            if (s->pendingCR) {
+                s->out[0] = L'\r';
+                s->out[1] = L'\n';
+                s->outPos = 0;
+                s->outLen = 2;
+                s->pendingCR = FALSE;
+                return TRUE;
+            }
+            return FALSE;
+        }
+
+        if (!s->eof && s->rawLen < STREAM_CHUNK) {
+            if (!ReadFile(s->hFile, s->raw + s->rawLen,
+                          STREAM_CHUNK - s->rawLen, &got, NULL)) {
+                s->failed = TRUE;
+                return FALSE;
+            }
+            if (got == 0) s->eof = TRUE;
+            else s->rawLen += (int)got;
+        }
+
+        proc = s->rawLen;
+        if (s->encoding == JENC_UTF16LE) {
+            proc &= ~1;
+        } else if (!s->eof) {
+            if (s->encoding == JENC_ANSI) {
+                UINT cp = s->cp;
+                i = 0;
+                while (i < proc) {
+                    if (IsDBCSLeadByteEx(cp, s->raw[i])) {
+                        if (i + 1 >= proc) break;
+                        i += 2;
+                    } else {
+                        ++i;
+                    }
+                }
+                proc = i;
+            } else {
+                int k = 0;
+                int idx = proc - 1;
+                while (idx >= 0 && (s->raw[idx] & 0xC0) == 0x80 && k < 3) {
+                    --idx;
+                    ++k;
+                }
+                if (idx >= 0) {
+                    unsigned char lead = s->raw[idx];
+                    int need = 0;
+                    if (lead >= 0xC2 && lead <= 0xDF) need = 2;
+                    else if (lead >= 0xE0 && lead <= 0xEF) need = 3;
+                    else if (lead >= 0xF0 && lead <= 0xF4) need = 4;
+                    if (need && k + 1 < need) proc = idx;
+                }
+            }
+        }
+
+        if (proc > 0) {
+            if (s->encoding == JENC_UTF16LE) {
+                for (i = 0; i < proc; i += 2) {
+                    s->conv[wn++] = (WCHAR)(s->raw[i] |
+                                            ((WCHAR)s->raw[i + 1] << 8));
+                }
+            } else {
+                UINT cp = (s->encoding == JENC_ANSI) ? s->cp : CP_UTF8;
+                wn = MultiByteToWideChar(cp, 0, (LPCCH)s->raw, proc,
+                                         s->conv, STREAM_CHUNK);
+                if (wn < 0) wn = 0;
+            }
+            if (proc < s->rawLen)
+                memmove(s->raw, s->raw + proc, (size_t)(s->rawLen - proc));
+            s->rawLen -= proc;
+            if (s->eof && s->encoding == JENC_UTF16LE && (s->rawLen & 1))
+                s->rawLen = 0;
+        }
+
+        for (i = 0; i < wn; ++i) {
+            WCHAR ch = s->conv[i];
+            if (s->pendingCR) {
+                if (ch == L'\n') {
+                    s->out[o++] = L'\r';
+                    s->out[o++] = L'\n';
+                    s->pendingCR = FALSE;
+                    continue;
+                }
+                s->out[o++] = L'\r';
+                s->out[o++] = L'\n';
+                s->pendingCR = FALSE;
+            }
+            if (ch == L'\r') {
+                s->pendingCR = TRUE;
+            } else if (ch == L'\n') {
+                s->out[o++] = L'\r';
+                s->out[o++] = L'\n';
+            } else {
+                s->out[o++] = ch;
+            }
+        }
+        s->outPos = 0;
+        s->outLen = o;
+        if (o > 0) return TRUE;
+    }
+}
+
+static DWORD CALLBACK StreamInCallback(DWORD_PTR cookie, LPBYTE pbBuff,
+                                       LONG cb, LONG *pcb)
+{
+    StreamInState *s = (StreamInState *)cookie;
+    WCHAR *dst = (WCHAR *)pbBuff;
+    LONG cap = cb / 2;
+    LONG copied = 0;
+
+    while (copied < cap) {
+        int avail = s->outLen - s->outPos;
+        int take;
+        if (avail <= 0) {
+            if (!StreamInRefill(s)) break;
+            avail = s->outLen - s->outPos;
+            if (avail <= 0) break;
+        }
+        take = avail;
+        if (take > (int)(cap - copied)) take = (int)(cap - copied);
+        memcpy(dst + copied, s->out + s->outPos,
+               (size_t)take * sizeof(WCHAR));
+        s->outPos += take;
+        copied += take;
+        s->totalChars += (DWORD)take;
+    }
+    *pcb = copied * (LONG)sizeof(WCHAR);
+    return s->failed ? 1 : 0;
+}
+
+typedef struct {
+    HANDLE hFile;
+    int encoding;
+    int eol;
+    UINT cp;
+    BOOL pendingCR;
+    BOOL pendingHigh;
+    WCHAR highSurrogate;
+    BOOL hasPendingByte;
+    BYTE pendingByte;
+    BOOL failed;
+    WCHAR *wbuf;
+    int wbufCap;
+    BYTE *bbuf;
+    int bbufCap;
+    DWORD totalInChars;
+} StreamOutState;
+
+static BOOL WriteAllHandle(HANDLE h, const void *data, DWORD size)
+{
+    const BYTE *p = (const BYTE *)data;
+    while (size > 0) {
+        DWORD written = 0;
+        if (!WriteFile(h, p, size, &written, NULL) || written == 0)
+            return FALSE;
+        p += written;
+        size -= written;
+    }
+    return TRUE;
+}
+
+static BOOL StreamOutEnsureW(StreamOutState *s, int need)
+{
+    WCHAR *p;
+    int cap;
+    if (need <= s->wbufCap) return TRUE;
+    cap = s->wbufCap ? s->wbufCap : 4096;
+    while (cap < need) cap *= 2;
+    p = (WCHAR *)realloc(s->wbuf, (size_t)cap * sizeof(WCHAR));
+    if (!p) {
+        s->failed = TRUE;
+        return FALSE;
+    }
+    s->wbuf = p;
+    s->wbufCap = cap;
+    return TRUE;
+}
+
+static BOOL StreamOutEnsureB(StreamOutState *s, int need)
+{
+    BYTE *p;
+    int cap;
+    if (need <= s->bbufCap) return TRUE;
+    cap = s->bbufCap ? s->bbufCap : 4096;
+    while (cap < need) cap *= 2;
+    p = (BYTE *)realloc(s->bbuf, (size_t)cap);
+    if (!p) {
+        s->failed = TRUE;
+        return FALSE;
+    }
+    s->bbuf = p;
+    s->bbufCap = cap;
+    return TRUE;
+}
+
+static BOOL StreamOutEmitWide(StreamOutState *s, const WCHAR *w, int n)
+{
+    if (n <= 0) return TRUE;
+    if (s->encoding == JENC_UTF16LE) {
+        if (!WriteAllHandle(s->hFile, w, (DWORD)((size_t)n * sizeof(WCHAR)))) {
+            s->failed = TRUE;
+            return FALSE;
+        }
+        return TRUE;
+    } else {
+        UINT cp = (s->encoding == JENC_ANSI) ? s->cp : CP_UTF8;
+        int bytes = WideCharToMultiByte(cp, 0, w, n, NULL, 0, NULL, NULL);
+        if (bytes < 0) bytes = 0;
+        if (bytes == 0) return TRUE;
+        if (!StreamOutEnsureB(s, bytes)) return FALSE;
+        if (WideCharToMultiByte(cp, 0, w, n, (LPSTR)s->bbuf, bytes,
+                                NULL, NULL) <= 0) {
+            s->failed = TRUE;
+            return FALSE;
+        }
+        if (!WriteAllHandle(s->hFile, s->bbuf, (DWORD)bytes)) {
+            s->failed = TRUE;
+            return FALSE;
+        }
+        return TRUE;
+    }
+}
+
+static BOOL StreamOutEmitNewline(StreamOutState *s)
+{
+    WCHAR nl[2];
+    if (s->eol == JEOL_LF) {
+        nl[0] = L'\n';
+        return StreamOutEmitWide(s, nl, 1);
+    }
+    if (s->eol == JEOL_CR) {
+        nl[0] = L'\r';
+        return StreamOutEmitWide(s, nl, 1);
+    }
+    nl[0] = L'\r';
+    nl[1] = L'\n';
+    return StreamOutEmitWide(s, nl, 2);
+}
+
+static BOOL StreamOutProcessChars(StreamOutState *s, const WCHAR *src,
+                                  int count)
+{
+    int i, o = 0;
+    if (count <= 0) return TRUE;
+    if (!StreamOutEnsureW(s, count * 2 + 4)) return FALSE;
+    if (s->pendingHigh) {
+        s->wbuf[o++] = s->highSurrogate;
+        s->pendingHigh = FALSE;
+    }
+    for (i = 0; i < count; ++i) {
+        WCHAR ch = src[i];
+        if (i == count - 1 && ch >= 0xD800 && ch <= 0xDBFF) {
+            s->highSurrogate = ch;
+            s->pendingHigh = TRUE;
+            break;
+        }
+        if (s->pendingCR) {
+            if (ch == L'\n') {
+                s->pendingCR = FALSE;
+                if (!StreamOutEmitWide(s, s->wbuf, o)) return FALSE;
+                o = 0;
+                if (!StreamOutEmitNewline(s)) return FALSE;
+                continue;
+            }
+            s->pendingCR = FALSE;
+            if (s->eol == JEOL_CRLF) {
+                s->wbuf[o++] = L'\r';
+                s->wbuf[o++] = L'\n';
+            } else if (s->eol == JEOL_LF) {
+                s->wbuf[o++] = L'\n';
+            } else {
+                s->wbuf[o++] = L'\r';
+            }
+        }
+        if (ch == L'\r') {
+            s->pendingCR = TRUE;
+        } else if (ch == L'\n') {
+            if (s->eol == JEOL_CRLF) {
+                s->wbuf[o++] = L'\r';
+                s->wbuf[o++] = L'\n';
+            } else if (s->eol == JEOL_LF) {
+                s->wbuf[o++] = L'\n';
+            } else {
+                s->wbuf[o++] = L'\r';
+            }
+        } else {
+            s->wbuf[o++] = ch;
+        }
+        if (o > count * 2) {
+            if (!StreamOutEmitWide(s, s->wbuf, o)) return FALSE;
+            o = 0;
+        }
+    }
+    if (o > 0) {
+        if (!StreamOutEmitWide(s, s->wbuf, o)) return FALSE;
+    }
+    return TRUE;
+}
+
+static DWORD CALLBACK StreamOutCallback(DWORD_PTR cookie, LPBYTE pbBuff,
+                                        LONG cb, LONG *pcb)
+{
+    StreamOutState *s = (StreamOutState *)cookie;
+    int offset = 0;
+    if (cb <= 0) {
+        *pcb = 0;
+        return 0;
+    }
+    if (s->hasPendingByte) {
+        WCHAR ch = (WCHAR)(s->pendingByte | ((WCHAR)pbBuff[0] << 8));
+        s->hasPendingByte = FALSE;
+        offset = 1;
+        s->totalInChars++;
+        StreamOutProcessChars(s, &ch, 1);
+    }
+    if (cb - offset >= 2) {
+        int wc = (cb - offset) / 2;
+        s->totalInChars += (DWORD)wc;
+        StreamOutProcessChars(s, (const WCHAR *)(pbBuff + offset), wc);
+    }
+    if ((cb - offset) & 1) {
+        s->pendingByte = pbBuff[cb - 1];
+        s->hasPendingByte = TRUE;
+    }
+    *pcb = cb;
+    return s->failed ? 1 : 0;
+}
+
+static BOOL StreamOutFinish(StreamOutState *s)
+{
+    if (s->failed) return FALSE;
+    if (s->pendingHigh) {
+        WCHAR ch = s->highSurrogate;
+        s->pendingHigh = FALSE;
+        if (!StreamOutProcessChars(s, &ch, 1)) return FALSE;
+    }
+    if (s->pendingCR) {
+        s->pendingCR = FALSE;
+        if (!StreamOutEmitNewline(s)) return FALSE;
+    }
+    return !s->failed;
+}
+
+static void SetEditorDefaultColor(HWND edit, BOOL dark)
+{
+    JSimpleCharFormatW cf;
+    ZeroMemory(&cf, sizeof(cf));
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_COLOR;
+    cf.crTextColor = dark ? RGB(220, 220, 220) : RGB(0, 0, 0);
+    SendMessageW(edit, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
+}
+
+static BOOL LoadDocLarge(Doc *d, const char *path)
+{
+    int enc = JENC_UTF8, eol = JEOL_CRLF;
+    DWORD bom = 0;
+    StreamInState *st;
+    JEditStream es;
+    HANDLE h;
+    BOOL ok = FALSE;
+
+    if (!d || !d->edit || !path) return FALSE;
+    if (!LargeDetectFile(path, &enc, &eol, &bom)) return FALSE;
+
+    d->largeMode = TRUE;
+    d->encoding = enc;
+    d->eol = eol;
+    d->markdownMode = MDIsMarkdownPath(path);
+    HistFreeChain(d);
+    d->savedHash[0] = '\0';
+    d->curHash[0] = '\0';
+    lstrcpynA(d->path, path, MAX_PATH);
+    JBaseName(path, d->name, sizeof(d->name));
+
+    h = CreateFileA(path, GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    if (bom > 0 && SetFilePointer(h, (LONG)bom, NULL, FILE_BEGIN) ==
+                       INVALID_SET_FILE_POINTER) {
+        CloseHandle(h);
+        return FALSE;
+    }
+
+    st = (StreamInState *)malloc(sizeof(StreamInState));
+    if (!st) {
+        CloseHandle(h);
+        return FALSE;
+    }
+    ZeroMemory(st, sizeof(*st));
+    st->hFile = h;
+    st->encoding = enc;
+    st->cp = JSystemAnsiCodePage();
+
+    d->restoring = TRUE;
+    SendMessageW(d->edit, EM_EXLIMITTEXT, 0, 0x7FFFFFFE);
+    SendMessageW(d->edit, EM_SETBKGNDCOLOR, 0,
+                 (LPARAM)(g_darkMode ? RGB(30, 30, 30) : RGB(255, 255, 255)));
+    SetEditorDefaultColor(d->edit, g_darkMode);
+    SendMessageW(d->edit, EM_SETUNDOLIMIT, 0, 0);
+    SendMessageW(d->edit, WM_SETREDRAW, FALSE, 0);
+
+    ZeroMemory(&es, sizeof(es));
+    es.dwCookie = (DWORD_PTR)st;
+    es.pfnCallback = StreamInCallback;
+    SendMessageW(d->edit, EM_STREAMIN, SF_TEXT | SF_UNICODE, (LPARAM)&es);
+    ok = (es.dwError == 0 && !st->failed);
+    d->largeTextLen = (LONG)st->totalChars;
+    d->largeLenDirty = FALSE;
+
+    SendMessageW(d->edit, WM_SETREDRAW, TRUE, 0);
+    SendMessageW(d->edit, EM_SETUNDOLIMIT, 100, 0);
+    CloseHandle(h);
+    free(st);
+    if (!ok) {
+        SendMessageW(d->edit, WM_SETTEXT, 0, (LPARAM)L"");
+        d->restoring = FALSE;
+        InvalidateRect(d->edit, NULL, TRUE);
+        return FALSE;
+    }
+
+    SendMessageW(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
+    SendMessageW(d->edit, EM_SETMODIFY, FALSE, 0);
+    SendMessageW(d->edit, EM_SETSEL, 0, 0);
+    d->restoring = FALSE;
+    d->modified = FALSE;
+    d->mdDirty = TRUE;
+    d->historyDirty = FALSE;
+    d->lastEditTick = 0;
+    d->editSignature = 0;
+
+    InvalidateRect(d->edit, NULL, TRUE);
+    RecentAdd(path);
+    RefreshTab(FindEdit(d->edit));
+    UpdateTitle();
+    return TRUE;
+}
+
+static BOOL SaveDocLarge(Doc *d, const char *path)
+{
+    char tmp[MAX_PATH + 16];
+    HANDLE h;
+    StreamOutState st;
+    JEditStream es;
+    BOOL ok = FALSE;
+    int idx;
+
+    if (!d || !d->edit || !path || !path[0]) return FALSE;
+    if (strlen(path) + 7 >= sizeof(tmp)) return FALSE;
+    lstrcpyA(tmp, path);
+    lstrcatA(tmp, ".jdtmp");
+
+    h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+
+    if (d->encoding == JENC_UTF8_BOM) {
+        static const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
+        if (!WriteAllHandle(h, bom, 3)) {
+            CloseHandle(h);
+            DeleteFileA(tmp);
+            return FALSE;
+        }
+    } else if (d->encoding == JENC_UTF16LE) {
+        static const unsigned char bom[2] = { 0xFF, 0xFE };
+        if (!WriteAllHandle(h, bom, 2)) {
+            CloseHandle(h);
+            DeleteFileA(tmp);
+            return FALSE;
+        }
+    }
+
+    ZeroMemory(&st, sizeof(st));
+    st.hFile = h;
+    st.encoding = d->encoding;
+    st.eol = d->eol;
+    st.cp = JSystemAnsiCodePage();
+
+    ZeroMemory(&es, sizeof(es));
+    es.dwCookie = (DWORD_PTR)&st;
+    es.pfnCallback = StreamOutCallback;
+    SendMessageW(d->edit, EM_STREAMOUT, SF_TEXT | SF_UNICODE, (LPARAM)&es);
+
+    if (es.dwError == 0 && StreamOutFinish(&st)) ok = TRUE;
+    if (st.wbuf) free(st.wbuf);
+    if (st.bbuf) free(st.bbuf);
+    CloseHandle(h);
+    if (!ok) {
+        DeleteFileA(tmp);
+        return FALSE;
+    }
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING |
+                                 MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileA(tmp);
+        return FALSE;
+    }
+
+    lstrcpynA(d->path, path, MAX_PATH);
+    JBaseName(path, d->name, sizeof(d->name));
+    d->markdownMode = MDIsMarkdownPath(path);
+    d->modified = FALSE;
+    d->historyDirty = FALSE;
+    d->lastEditTick = 0;
+    d->mdDirty = TRUE;
+    d->savedHash[0] = '\0';
+    d->curHash[0] = '\0';
+    d->largeMode = TRUE;
+    d->largeTextLen = (LONG)st.totalInChars;
+    d->largeLenDirty = FALSE;
+    SendMessageW(d->edit, EM_SETMODIFY, FALSE, 0);
+    RecentAdd(path);
+    idx = FindEdit(d->edit);
+    if (idx >= 0) RefreshTab(idx);
+    UpdateTitle();
+    ApplyMainMenu();
+    return TRUE;
+}
+
 static BOOL LoadDoc(Doc *d, const char *path)
 {
     unsigned char *data = NULL;
@@ -1910,6 +2870,13 @@ static BOOL LoadDoc(Doc *d, const char *path)
     char pathHead[JHASH_LEN + 1] = "";
     JVersionInfo info;
 
+    {
+        DWORD preSize = 0;
+        if (JGetFileSizeDWord(path, &preSize) &&
+            preSize >= LARGE_DOC_THRESHOLD)
+            return LoadDocLarge(d, path);
+        d->largeMode = FALSE;
+    }
     size = JReadFileBytes(path, &data);
     if (size == 0 && GetLastError() != ERROR_SUCCESS) return FALSE;
 
@@ -1927,8 +2894,8 @@ static BOOL LoadDoc(Doc *d, const char *path)
     d->eol = JDetectEol(decoded ? decoded : "");
     normalized = JNormalizeEolToCrlf(decoded ? decoded : "");
 
-    SetWindowTextA(d->edit, normalized ? normalized : "");
-    SendMessageA(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
+    EditorSetTextUtf8(d->edit, normalized ? normalized : "");
+    SendMessageW(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
     lstrcpynA(d->path, path, MAX_PATH);
     ApplyEditorHighlight(d->edit, path, g_darkMode);
     if (normalized) free(normalized);
@@ -1984,16 +2951,15 @@ static BOOL SaveDoc(Doc *d, const char *path)
     BOOL firstSave;
 
     if (!d || !d->edit || !path) return FALSE;
+    if (d->largeMode) return SaveDocLarge(d, path);
     firstSave = (d->path[0] == '\0');
     HistCheckpoint(d);
 
-    len = GetWindowTextLengthA(d->edit);
-    text = (char *)GlobalAlloc(GPTR, len + 1);
+    text = EditorGetTextUtf8(d->edit);
     if (!text) return FALSE;
-    if (len > 0) GetWindowTextA(d->edit, text, len + 1);
 
     bytes = JEncodeFromAnsi(text, d->encoding, d->eol, &size);
-    GlobalFree(text);
+    free(text);
     if (!bytes) return FALSE;
     HistHashData(bytes, size, hash);
 
@@ -2035,6 +3001,7 @@ static BOOL SaveDoc(Doc *d, const char *path)
     ApplyEditorHighlight(d->edit, d->path, g_darkMode);
     ApplyEditorWrapState(d->edit, DocWrapEnabled(d));
     d->editSignature = EditorSignature(d->edit);
+    SendMessageW(d->edit, EM_SETMODIFY, FALSE, 0);
     ApplyMainMenu();
     return TRUE;
 }
@@ -2046,26 +3013,35 @@ static HWND CreateDocEditorWindow(int idx)
 {
     Doc *d = &g_docs[idx];
     BOOL wrap = DocWrapEnabled(d);
-    HWND edit = CreateWindowExA(
-        0, Highlight_EditorClass(), "",
+    WCHAR *cls = Utf8ToWideAlloc(Highlight_EditorClass(), -1);
+    HWND edit;
+
+    if (!cls) return NULL;
+    edit = CreateWindowExW(
+        0, cls, L"",
         WS_CHILD | WS_VSCROLL | ES_MULTILINE |
         ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN |
         (wrap ? 0 : (WS_HSCROLL | ES_AUTOHSCROLL)),
         0, HEADER_H, 100, 100, g_hMain,
         (HMENU)(INT_PTR)(IDC_TAB + 100 + idx), g_hInst, NULL);
+    free(cls);
 
-    SendMessageA(edit, WM_SETFONT, (WPARAM)d->font, TRUE);
+    if (edit) {
+        /* RichEdit defaults to a small text limit; lift it for all docs so
+           large files can be edited, not just displayed. */
+        SendMessageW(edit, EM_EXLIMITTEXT, 0, 0x7FFFFFFE);
+        SendMessageW(edit, WM_SETFONT, (WPARAM)d->font, TRUE);
+    }
     d->wrapApplied = wrap;
     return edit;
 }
 
-/* Recreate the edit control when switching wrap modes (RichEdit 1.0). */
+/* Recreate the edit control when switching wrap modes (RichEdit 4.1 Unicode). */
 static void RecreateDocEditor(int idx)
 {
     Doc *d;
     HWND oldEdit, newEdit;
     char *text = NULL;
-    int len = 0;
     DWORD selStart = 0, selEnd = 0;
     LRESULT firstVisible = 0;
     BOOL isActive;
@@ -2076,14 +3052,11 @@ static void RecreateDocEditor(int idx)
     if (!oldEdit || !IsWindow(oldEdit)) return;
 
     isActive = (g_active == idx);
-    len = GetWindowTextLengthA(oldEdit);
-    if (len > 0) {
-        text = (char *)GlobalAlloc(GPTR, len + 1);
-        if (text) GetWindowTextA(oldEdit, text, len + 1);
-    }
-    SendMessageA(oldEdit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
-    firstVisible = SendMessageA(oldEdit, J_EM_GETFIRSTVISIBLELINE, 0, 0);
+    text = EditorGetTextUtf8(oldEdit);
+    SendMessageW(oldEdit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+    firstVisible = SendMessageW(oldEdit, J_EM_GETFIRSTVISIBLELINE, 0, 0);
 
+    /* New control has no character formatting; re-run find marks after. */
     g_suppressEditorChange = TRUE;
     d->restoring = TRUE;
 
@@ -2093,7 +3066,7 @@ static void RecreateDocEditor(int idx)
     d->edit = newEdit;
 
     if (newEdit) {
-        if (text) SetWindowTextA(newEdit, text);
+        if (text) EditorSetTextUtf8(newEdit, text);
         ApplyControlScrollTheme(newEdit);
         ApplyEditorHighlight(newEdit, d->path, g_darkMode);
         ApplyEditorWrapState(newEdit, DocWrapEnabled(d));
@@ -2102,17 +3075,18 @@ static void RecreateDocEditor(int idx)
         if (isActive) ShowWindow(newEdit, SW_SHOW);
         Layout();
 
-        SendMessageA(newEdit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
+        SendMessageW(newEdit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
         if (firstVisible > 0)
-            SendMessageA(newEdit, J_EM_LINESCROLL, 0, (LPARAM)firstVisible);
-        SendMessageA(newEdit, EM_SCROLLCARET, 0, 0);
+            SendMessageW(newEdit, J_EM_LINESCROLL, 0, (LPARAM)firstVisible);
+        SendMessageW(newEdit, EM_SCROLLCARET, 0, 0);
         InvalidateRect(newEdit, NULL, TRUE);
         UpdateWindow(newEdit);
         if (isActive) SetFocus(newEdit);
         d->editSignature = EditorSignature(newEdit);
+        if (isActive && g_findVisible) FindRefresh(FALSE);
     }
 
-    if (text) GlobalFree(text);
+    if (text) free(text);
     d->restoring = FALSE;
     g_suppressEditorChange = FALSE;
 }
@@ -2153,7 +3127,8 @@ static int NewDoc(const char *path)
                         APP_NAME, MB_OK | MB_ICONERROR);
         }
     }
-    ApplyEditorHighlight(g_docs[idx].edit, path ? path : "", g_darkMode);
+    if (!g_docs[idx].largeMode)
+        ApplyEditorHighlight(g_docs[idx].edit, path ? path : "", g_darkMode);
     ShowDoc(idx);
     if (!path || !path[0]) {
         /* Keep an explicit empty root so Undo can return to the first buffer state. */
@@ -2235,6 +3210,7 @@ static void CurrentFileDir(char *out, DWORD size)
         while (slash > out && slash[-1] != '\\' && slash[-1] != '/')
             --slash;
         if (slash > out) slash[-1] = '\0';
+        else out[0] = '\0';
     }
     if (!out[0]) lstrcpynA(out, g_exeDir, size);
 }
@@ -2256,18 +3232,24 @@ static void StartInteractiveShell(const char *workDir)
     lstrcpynA(cmd, "cmd.exe /Q /K", sizeof(cmd));
     AppendOutput(Tr("output.cmd_started",
                     "\r\n[CMD session started. Type commands below.]\r\n"));
-    if (!RunnerStart(&g_runner, cmd, dir)) {
-        AppendOutput(Tr("run.start_failed",
-                        "[Failed to start. Check runtime settings.]\r\n"));
-        g_shellMode = FALSE;
-        return;
+    {
+        int cols = 80, rows = 24;
+        TermGetSize(g_outEdit, &cols, &rows);
+        if (!RunnerStart(&g_runner, cmd, dir, cols, rows)) {
+            AppendOutput(Tr("run.start_failed",
+                            "[Failed to start. Check runtime settings.]\r\n"));
+            g_shellMode = FALSE;
+            return;
+        }
     }
     SetTimer(g_hMain, 2, 100, NULL);
 }
 
-static void TerminalSendLine(void);
-static void TerminalBackspace(void);
-static void TerminalChar(char ch);
+static void AppendOutputWide(const WCHAR *wide, int len)
+{
+    if (!g_outEdit || !wide || len <= 0) return;
+    TermAppendWide(g_outEdit, wide, len);
+}
 
 static void ShowOutput(BOOL show)
 {
@@ -2277,72 +3259,72 @@ static void ShowOutput(BOOL show)
     if (show && g_outEdit) SetFocus(g_outEdit);
 }
 
-static void TerminalChar(char ch)
+static void AppendOutput(const char *text)
 {
-    size_t n = strlen(g_terminalInput);
-    char echo[2] = {ch, 0};
-    if (n + 1 >= sizeof(g_terminalInput)) return;
-    g_terminalInput[n] = ch;
-    g_terminalInput[n + 1] = '\0';
-    AppendOutput(echo);
+    if (!g_outEdit || !text) return;
+    TermAppendUtf8(g_outEdit, text, -1);
 }
 
-static void TerminalBackspace(void)
+static void ClearOutput(void)
 {
-    size_t n = strlen(g_terminalInput);
-    DWORD len;
-
-    if (n == 0 || !g_outEdit) return;
-    len = (DWORD)SendMessageA(g_outEdit, WM_GETTEXTLENGTH, 0, 0);
-    if (len == 0) return;
-
-    /* Terminal input is always echoed at the end; force the caret there. */
-    g_terminalInput[n - 1] = '\0';
-    SendMessageA(g_outEdit, EM_SETREADONLY, FALSE, 0);
-    SendMessageA(g_outEdit, EM_SETSEL, len - 1, len);
-    SendMessageA(g_outEdit, EM_REPLACESEL, TRUE, (LPARAM)"");
-    SendMessageA(g_outEdit, EM_SETREADONLY, TRUE, 0);
-    len = (DWORD)SendMessageA(g_outEdit, WM_GETTEXTLENGTH, 0, 0);
-    SendMessageA(g_outEdit, EM_SETSEL, len, len);
-    SendMessageA(g_outEdit, EM_SCROLLCARET, 0, 0);
+    if (g_outEdit) TermClear(g_outEdit);
 }
 
-static void TerminalSendLine(void)
+static void TerminalFallbackInput(const char *data, int len)
 {
-    if (!g_terminalInput[0]) {
-        AppendOutput("\r\n");
-        if (RunnerIsRunning(&g_runner))
-            RunnerWriteInput(&g_runner, "");
-        g_terminalInput[0] = '\0';
-        return;
+    int i;
+    if (!data || len <= 0) return;
+    for (i = 0; i < len; ++i) {
+        unsigned char b = (unsigned char)data[i];
+        if (b == '\r') {
+            AppendOutput("\r\n");
+            if (RunnerIsRunning(&g_runner))
+                RunnerWriteInput(&g_runner, g_terminalInput);
+            g_terminalInput[0] = '\0';
+        } else if (b == 0x7F || b == '\b') {
+            size_t n = strlen(g_terminalInput);
+            if (n > 0) {
+                const unsigned char *s = (const unsigned char *)g_terminalInput;
+                if (n >= 4 && (s[n - 4] & 0xF8) == 0xF0) n -= 4;
+                else if (n >= 3 && (s[n - 3] & 0xF0) == 0xE0) n -= 3;
+                else if (n >= 2 && (s[n - 2] & 0xE0) == 0xC0) n -= 2;
+                else n -= 1;
+                g_terminalInput[n] = '\0';
+                AppendOutput("\b \b");
+            }
+        } else if (b == '\t' || b >= 32) {
+            size_t n = strlen(g_terminalInput);
+            if (n + 1 < sizeof(g_terminalInput)) {
+                char tmp[2];
+                g_terminalInput[n] = (char)b;
+                g_terminalInput[n + 1] = '\0';
+                tmp[0] = (char)b;
+                tmp[1] = '\0';
+                AppendOutput(tmp);
+            }
+        }
     }
+}
 
+static void TerminalInputCallback(const char *data, int len)
+{
+    if (!data || len <= 0) return;
     if (!RunnerIsRunning(&g_runner)) {
         if (!g_lastWorkDir[0])
             CurrentFileDir(g_lastWorkDir, sizeof(g_lastWorkDir));
         StartInteractiveShell(g_lastWorkDir);
     }
+    if (!RunnerIsRunning(&g_runner)) return;
+    if (RunnerIsPty(&g_runner))
+        RunnerWriteRaw(&g_runner, data, len);
+    else
+        TerminalFallbackInput(data, len);
+}
 
-    AppendOutput("\r\n");
+static void TerminalResizeCallback(int cols, int rows)
+{
     if (RunnerIsRunning(&g_runner))
-        RunnerWriteInput(&g_runner, g_terminalInput);
-    g_terminalInput[0] = '\0';
-}
-
-static void AppendOutput(const char *text)
-{
-    DWORD len;
-    if (!g_outEdit || !text) return;
-    len = GetWindowTextLengthA(g_outEdit);
-    SendMessageA(g_outEdit, EM_SETSEL, len, len);
-    SendMessageA(g_outEdit, EM_REPLACESEL, TRUE, (LPARAM)text);
-    SendMessageA(g_outEdit, EM_SCROLLCARET, 0, 0);
-    SendMessageA(g_outEdit, WM_VSCROLL, SB_BOTTOM, 0);
-}
-
-static void ClearOutput(void)
-{
-    if (g_outEdit) SetWindowTextA(g_outEdit, "");
+        RunnerResize(&g_runner, cols, rows);
 }
 
 static BOOL SaveActiveOrPrompt(void)
@@ -2600,9 +3582,11 @@ static void LaunchCommand(const char *cmd, const char *workDir)
     lstrcpynA(g_lastWorkDir, dir, sizeof(g_lastWorkDir));
 
     g_terminalInput[0] = '\0';
-    AppendOutput("\r\n");
-    AppendOutput(line);
-    AppendOutput("\r\n");
+    if (!RunnerIsPty(&g_runner)) {
+        AppendOutput("\r\n");
+        AppendOutput(line);
+        AppendOutput("\r\n");
+    }
     RunnerWriteInput(&g_runner, line);
     g_shellMode = TRUE;
     g_wasRunning = TRUE;
@@ -2938,9 +3922,11 @@ static void GitClonePrompt(void)
     ShowOutput(TRUE);
     if (!RunnerIsRunning(&g_runner))
         StartInteractiveShell(parent);
-    AppendOutput("\r\n");
-    AppendOutput(cmd);
-    AppendOutput("\r\n");
+    if (!RunnerIsPty(&g_runner)) {
+        AppendOutput("\r\n");
+        AppendOutput(cmd);
+        AppendOutput("\r\n");
+    }
     if (RunnerIsRunning(&g_runner)) {
         RunnerWriteInput(&g_runner, cmd);
         lstrcpynA(g_lastWorkDir, target, sizeof(g_lastWorkDir));
@@ -2974,10 +3960,15 @@ static void FormatActive(void)
     const char *toolKey = NULL;
     const char *formatArgs = NULL;
 
-    if (!d || !SaveActiveOrPrompt()) return;
+    if (!d) return;
+    ext = JPathExt(d->path);
+    if (lstrcmpiA(ext, ".json") == 0) {
+        JsonFormatBuiltin();
+        return;
+    }
+    if (!SaveActiveOrPrompt()) return;
     if (!d->path[0]) return;
 
-    ext = JPathExt(d->path);
     JQuoteIfNeeded(qFile, sizeof(qFile), d->path);
     cmd[0] = '\0';
 
@@ -3028,46 +4019,34 @@ static void FormatActive(void)
     LaunchCommand(cmd, workDir);
 }
 
+/* Lightweight change marker. Full-document scanning here made every timer
+   tick O(document size), which froze large files even while idle. */
 static DWORD EditorSignature(HWND edit)
 {
-    int len;
-    char *buf;
-    DWORD hash = 2166136261u;
-    int i;
-
-    if (!edit || !IsWindow(edit)) return 0;
-    len = GetWindowTextLengthA(edit);
-    if (len < 0) len = 0;
-    buf = (char *)GlobalAlloc(GPTR, len + 1);
-    if (!buf) return 0;
-    if (len > 0) GetWindowTextA(edit, buf, len + 1);
-    for (i = 0; i < len; ++i) {
-        hash ^= (unsigned char)buf[i];
-        hash *= 16777619u;
-    }
-    GlobalFree(buf);
-    hash ^= (DWORD)len;
-    return hash ? hash : 1;
+    (void)edit;
+    return 1u;
 }
 
-/* Detect edits even when the rich edit control skips EN_CHANGE (paste, IME). */
+/* Detect edits even when the rich edit control skips EN_CHANGE (paste, IME).
+   RichEdit's own modify flag gives us this in O(1). */
 static void SyncActiveDocChange(int idx)
 {
     Doc *d;
-    DWORD sig;
 
     if (idx < 0 || idx >= g_docCount) return;
     d = &g_docs[idx];
     if (!d->edit || !IsWindow(d->edit) || d->restoring) return;
 
-    sig = EditorSignature(d->edit);
-    if (sig == d->editSignature) return;
-    d->editSignature = sig;
+    if (!SendMessageW(d->edit, EM_GETMODIFY, 0, 0)) return;
+    SendMessageW(d->edit, EM_SETMODIFY, FALSE, 0);
     if (g_suppressEditorChange) return;
 
+    if (d->largeMode) d->largeLenDirty = TRUE;
+    d->editSignature = EditorSignature(d->edit);
     d->lastEditTick = GetTickCount();
     d->historyDirty = TRUE;
     d->mdDirty = TRUE;
+    if (g_findVisible) g_findStale = TRUE;
     if (!d->modified) {
         d->modified = TRUE;
         RefreshTab(idx);
@@ -3076,29 +4055,56 @@ static void SyncActiveDocChange(int idx)
     UpdateEditorHorizontalScroll(d->edit, !DocWrapEnabled(d));
 }
 
+static char g_statusCache[4][192];
+
+static void StatusSetText(int i, const char *text)
+{
+    if (i < 0 || i >= 4) return;
+    if (!text) text = "";
+    if (strcmp(g_statusCache[i], text) == 0) return;
+    lstrcpynA(g_statusCache[i], text, sizeof(g_statusCache[i]));
+    ControlSetTextUtf8(g_status[i], text);
+}
+
 static void UpdateStatus(void)
 {
     Doc *d = ActiveDoc();
     DWORD start = 0, end = 0;
     int line = 1, col = 1;
-    int chars;
+    int chars = 0;
     char s1[128], s2[128], s3[128], s4[160];
+    char *docText = NULL;
+    BOOL needPreview = FALSE;
 
     if (!d || !d->edit) {
-        SetWindowTextA(g_status[0], "");
-        SetWindowTextA(g_status[1], "");
-        SetWindowTextA(g_status[2], "");
-        SetWindowTextA(g_status[3], "");
+        StatusSetText(0, "");
+        StatusSetText(1, "");
+        StatusSetText(2, "");
+        StatusSetText(3, "");
         return;
     }
 
-    SendMessageA(d->edit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
-    line = (int)SendMessageA(d->edit, EM_LINEFROMCHAR, start, 0);
+    SendMessageW(d->edit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    line = (int)SendMessageW(d->edit, EM_LINEFROMCHAR, (WPARAM)start, 0);
     {
-        int lineIndex = (int)SendMessageA(d->edit, EM_LINEINDEX, line, 0);
+        int lineIndex = (int)SendMessageW(d->edit, EM_LINEINDEX, (WPARAM)line, 0);
         col = (int)start - lineIndex + 1;
     }
-    chars = GetWindowTextLengthA(d->edit);
+
+    if (d->largeMode) {
+        /* EM_GETTEXTLENGTH scans the whole document in RichEdit (hundreds of
+           ms for 100MB+ files). Never call it from the timer; show the count
+           captured at load/save time instead. */
+        chars = (int)d->largeTextLen;
+    } else {
+        chars = (int)SendMessageW(d->edit, WM_GETTEXTLENGTH, 0, 0);
+    }
+    if (chars < 0) chars = 0;
+    needPreview = (d->mdDirty && !d->largeMode &&
+                   (d->markdownMode || MDIsMarkdownPath(d->path)) &&
+                   g_hPreview);
+    if (needPreview)
+        docText = EditorGetTextUtf8(d->edit);
 
     wsprintfA(s1, "Ln %d, Col %d", line + 1, col);
     wsprintfA(s2, "%s: %d", Tr("status.chars", "Chars"), chars);
@@ -3110,21 +4116,17 @@ static void UpdateStatus(void)
               d->modified ? Tr("status.modified", "Modified") :
                             Tr("status.saved", "Saved"));
 
-    SetWindowTextA(g_status[0], s1);
-    SetWindowTextA(g_status[1], s2);
-    SetWindowTextA(g_status[2], s3);
-    SetWindowTextA(g_status[3], s4);
+    StatusSetText(0, s1);
+    StatusSetText(1, s2);
+    StatusSetText(2, s3);
+    StatusSetText(3, s4);
 
-    if (d->mdDirty && (d->markdownMode || MDIsMarkdownPath(d->path)) && g_hPreview) {
-        int len = GetWindowTextLengthA(d->edit);
-        char *text = (char *)GlobalAlloc(GPTR, len + 1);
-        if (text) {
-            GetWindowTextA(d->edit, text, len + 1);
-            MDPreviewRender(g_hPreview, text, g_darkMode);
-            GlobalFree(text);
-        }
+    if (needPreview) {
+        if (docText)
+            MDPreviewRender(g_hPreview, docText, g_darkMode);
         d->mdDirty = FALSE;
     }
+    if (docText) free(docText);
 }
 
 static void ChangeZoom(int delta)
@@ -3145,10 +4147,10 @@ static void ChangeZoom(int delta)
     }
 
     if (g_active >= 0 && g_active < g_docCount && g_docs[g_active].edit) {
-        SendMessageA(g_docs[g_active].edit, EM_GETSEL,
+        SendMessageW(g_docs[g_active].edit, EM_GETSEL,
                      (WPARAM)&selStart, (LPARAM)&selEnd);
         ZeroMemory(&scrollPos, sizeof(scrollPos));
-        haveScroll = SendMessageA(g_docs[g_active].edit, EM_GETSCROLLPOS, 0,
+        haveScroll = SendMessageW(g_docs[g_active].edit, EM_GETSCROLLPOS, 0,
                                   (LPARAM)&scrollPos) != 0;
     }
 
@@ -3158,7 +4160,7 @@ static void ChangeZoom(int delta)
         if (!edit || !IsWindow(edit)) continue;
         old = g_docs[i].font;
         g_docs[i].font = MakeMonoFont(g_fontSize);
-        SendMessageA(edit, WM_SETFONT, (WPARAM)g_docs[i].font, FALSE);
+        SendMessageW(edit, WM_SETFONT, (WPARAM)g_docs[i].font, FALSE);
         if (old) DeleteObject(old);
     }
     g_suppressEditorChange = FALSE;
@@ -3166,13 +4168,856 @@ static void ChangeZoom(int delta)
     if (g_active >= 0 && g_active < g_docCount && g_docs[g_active].edit) {
         HWND edit = g_docs[g_active].edit;
         ApplyEditorHighlight(edit, g_docs[g_active].path, g_darkMode);
-        SendMessageA(edit, EM_SETSEL, selStart, selEnd);
+        SendMessageW(edit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
         if (haveScroll)
-            SendMessageA(edit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollPos);
+            SendMessageW(edit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollPos);
         UpdateEditorHorizontalScroll(edit, !DocWrapEnabled(&g_docs[g_active]));
         InvalidateRect(edit, NULL, FALSE);
         UpdateWindow(edit);
+        if (g_findVisible) FindRefresh(FALSE);
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Built-in Find / Replace bar                                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    UINT cbSize;
+    DWORD dwMask;
+    DWORD dwEffects;
+    LONG yHeight;
+    LONG yOffset;
+    COLORREF crTextColor;
+    BYTE bCharSet;
+    BYTE bPitchAndFamily;
+    WCHAR szFaceName[32];
+    WORD wWeight;
+    SHORT sSpacing;
+    COLORREF crBackColor;
+    LCID lcid;
+    DWORD dwReserved;
+    SHORT sStyle;
+    WORD wKerning;
+    BYTE bUnderlineType;
+    BYTE bAnimation;
+    BYTE bRevAuthor;
+    BYTE bReserved1;
+} JCharFormat2W;
+
+#ifndef CFM_BACKCOLOR
+#define CFM_BACKCOLOR 0x04000000u
+#endif
+#ifndef SCF_ALL
+#define SCF_ALL 4
+#endif
+#ifndef SCF_SELECTION
+#define SCF_SELECTION 1
+#endif
+#ifndef EM_SETCHARFORMAT
+#define EM_SETCHARFORMAT (WM_USER + 68)
+#endif
+#ifndef BN_CLICKED
+#define BN_CLICKED 0
+#endif
+#ifndef EN_CHANGE
+#define EN_CHANGE 0x0300
+#endif
+
+static void FindSetBackground(HWND edit, int start, int end, COLORREF color)
+{
+    JCharFormat2W cf;
+    ZeroMemory(&cf, sizeof(cf));
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_BACKCOLOR;
+    cf.crBackColor = color;
+    SendMessageW(edit, EM_SETSEL, (WPARAM)start, (LPARAM)end);
+    SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+}
+
+static void FindClearMarks(HWND edit)
+{
+    JCharFormat2W cf;
+    if (!edit || !IsWindow(edit)) return;
+    ZeroMemory(&cf, sizeof(cf));
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_BACKCOLOR;
+    cf.crBackColor = ThemeEditorBg();
+    SendMessageW(edit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
+}
+
+static const char *FindButtonLabel(int id)
+{
+    switch (id) {
+    case IDC_FIND_PREV: return Tr("find.prev", "Prev");
+    case IDC_FIND_NEXT: return Tr("find.next", "Next");
+    case IDC_FIND_REGEX: return ".*";
+    case IDC_FIND_CASE: return "Aa";
+    case IDC_FIND_TOGGLE:
+        return g_findExpanded ? Tr("find.hide_replace", "Search")
+                              : Tr("find.show_replace", "Replace");
+    case IDC_FIND_REPLACE: return Tr("find.replace", "Replace");
+    case IDC_FIND_REPLACE_ALL: return Tr("find.replace_all", "All");
+    case IDC_FIND_CLOSE: return "X";
+    default: return "";
+    }
+}
+
+static BOOL FindHandleDrawItem(DRAWITEMSTRUCT *dis)
+{
+    int id;
+    const char *label;
+    RECT r;
+    COLORREF bg, fg, border;
+    HBRUSH brush;
+    HPEN pen, oldPen;
+    HGDIOBJ oldFont;
+    BOOL active = FALSE, pressed;
+
+    if (!dis || dis->CtlType != ODT_BUTTON) return FALSE;
+    id = (int)(dis->CtlID);
+    if (id < IDC_FIND_PREV || id > IDC_FIND_CLOSE) return FALSE;
+    if (id == IDC_FIND_INFO || id == IDC_FIND_PANEL || id == IDC_FIND_EDIT ||
+        id == IDC_FIND_REPLACE_EDIT)
+        return FALSE;
+
+    label = FindButtonLabel(id);
+    r = dis->rcItem;
+    pressed = (dis->itemState & ODS_SELECTED) != 0;
+    if (id == IDC_FIND_REGEX) active = g_findRegex;
+    else if (id == IDC_FIND_CASE) active = g_findCaseSensitive;
+    else if (id == IDC_FIND_TOGGLE) active = g_findExpanded;
+
+    if (pressed)
+        bg = g_darkMode ? RGB(70, 74, 82) : RGB(214, 224, 238);
+    else if (active)
+        bg = g_darkMode ? RGB(52, 82, 120) : RGB(206, 226, 250);
+    else
+        bg = g_darkMode ? RGB(48, 48, 49) : RGB(248, 249, 250);
+    fg = g_darkMode ? RGB(232, 232, 232) : RGB(32, 32, 32);
+    border = g_darkMode ? RGB(92, 92, 94) : RGB(202, 206, 212);
+
+    brush = CreateSolidBrush(bg);
+    FillRect(dis->hDC, &r, brush);
+    DeleteObject(brush);
+    pen = CreatePen(PS_SOLID, 1, border);
+    oldPen = SelectObject(dis->hDC, pen);
+    SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+    Rectangle(dis->hDC, r.left, r.top, r.right, r.bottom);
+    SelectObject(dis->hDC, oldPen);
+    DeleteObject(pen);
+
+    oldFont = SelectObject(dis->hDC, g_uiFont);
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, fg);
+    InflateRect(&r, -2, -1);
+    DrawTextUtf8(dis->hDC, label, -1, &r,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dis->hDC, oldFont);
+    return TRUE;
+}
+
+static LRESULT CALLBACK FindEditSubclassProc(HWND hwnd, UINT msg,
+                                             WPARAM wp, LPARAM lp)
+{
+    WNDPROC oldProc = (hwnd == g_findReplaceEdit)
+                          ? g_findReplaceEditOldProc : g_findEditOldProc;
+    if (msg == WM_KEYDOWN) {
+        BOOL shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (wp == VK_RETURN) {
+            if (hwnd == g_findReplaceEdit) FindReplaceOne();
+            else FindStep(shift ? -1 : 1);
+            return 0;
+        }
+        if (wp == VK_ESCAPE) {
+            FindCloseBar();
+            return 0;
+        }
+        if (wp == VK_F3) {
+            FindStep(shift ? -1 : 1);
+            return 0;
+        }
+    }
+    return CallWindowProcW(oldProc, hwnd, msg, wp, lp);
+}
+
+static void FindEnsureControls(void)
+{
+    if (g_findPanel || !g_hMain) return;
+
+    g_findPanel = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10, g_hMain, NULL,
+        g_hInst, NULL);
+    g_findEdit = CreateWindowExW(0, L"EDIT", L"",
+        WS_CHILD | ES_LEFT | ES_AUTOHSCROLL | WS_CLIPSIBLINGS,
+        0, 0, 10, 26, g_hMain, (HMENU)(INT_PTR)IDC_FIND_EDIT,
+        g_hInst, NULL);
+    g_findReplaceEdit = CreateWindowExW(0, L"EDIT", L"",
+        WS_CHILD | ES_LEFT | ES_AUTOHSCROLL | WS_CLIPSIBLINGS,
+        0, 0, 10, 26, g_hMain, (HMENU)(INT_PTR)IDC_FIND_REPLACE_EDIT,
+        g_hInst, NULL);
+    g_findPrevBtn = CreateWindowExW(0, L"BUTTON", L"",
+        WS_CHILD | BS_OWNERDRAW | WS_CLIPSIBLINGS, 0, 0, 32, 26,
+        g_hMain, (HMENU)(INT_PTR)IDC_FIND_PREV, g_hInst, NULL);
+    g_findNextBtn = CreateWindowExW(0, L"BUTTON", L"",
+        WS_CHILD | BS_OWNERDRAW | WS_CLIPSIBLINGS, 0, 0, 32, 26,
+        g_hMain, (HMENU)(INT_PTR)IDC_FIND_NEXT, g_hInst, NULL);
+    g_findCaseBtn = CreateWindowExW(0, L"BUTTON", L"",
+        WS_CHILD | BS_OWNERDRAW | WS_CLIPSIBLINGS, 0, 0, 34, 26,
+        g_hMain, (HMENU)(INT_PTR)IDC_FIND_CASE, g_hInst, NULL);
+    g_findRegexBtn = CreateWindowExW(0, L"BUTTON", L"",
+        WS_CHILD | BS_OWNERDRAW | WS_CLIPSIBLINGS, 0, 0, 34, 26,
+        g_hMain, (HMENU)(INT_PTR)IDC_FIND_REGEX, g_hInst, NULL);
+    g_findToggleBtn = CreateWindowExW(0, L"BUTTON", L"",
+        WS_CHILD | BS_OWNERDRAW | WS_CLIPSIBLINGS, 0, 0, 78, 26,
+        g_hMain, (HMENU)(INT_PTR)IDC_FIND_TOGGLE, g_hInst, NULL);
+    g_findCloseBtn = CreateWindowExW(0, L"BUTTON", L"",
+        WS_CHILD | BS_OWNERDRAW | WS_CLIPSIBLINGS, 0, 0, 28, 26,
+        g_hMain, (HMENU)(INT_PTR)IDC_FIND_CLOSE, g_hInst, NULL);
+    g_findReplaceBtn = CreateWindowExW(0, L"BUTTON", L"",
+        WS_CHILD | BS_OWNERDRAW | WS_CLIPSIBLINGS, 0, 0, 82, 26,
+        g_hMain, (HMENU)(INT_PTR)IDC_FIND_REPLACE, g_hInst, NULL);
+    g_findReplaceAllBtn = CreateWindowExW(0, L"BUTTON", L"",
+        WS_CHILD | BS_OWNERDRAW | WS_CLIPSIBLINGS, 0, 0, 92, 26,
+        g_hMain, (HMENU)(INT_PTR)IDC_FIND_REPLACE_ALL, g_hInst, NULL);
+    g_findInfo = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | SS_LEFT | SS_CENTERIMAGE | WS_CLIPSIBLINGS,
+        0, 0, 96, 26, g_hMain, (HMENU)(INT_PTR)IDC_FIND_INFO,
+        g_hInst, NULL);
+
+    if (g_uiFont) {
+        HWND ctrls[] = { g_findEdit, g_findReplaceEdit, g_findInfo,
+            g_findPrevBtn, g_findNextBtn, g_findCaseBtn, g_findRegexBtn,
+            g_findToggleBtn, g_findCloseBtn, g_findReplaceBtn,
+            g_findReplaceAllBtn };
+        int i;
+        for (i = 0; i < (int)(sizeof(ctrls) / sizeof(ctrls[0])); ++i) {
+            if (ctrls[i]) SendMessageW(ctrls[i], WM_SETFONT,
+                                       (WPARAM)g_uiFont, TRUE);
+        }
+    }
+    g_findEditOldProc = (WNDPROC)SetWindowLongW(
+        g_findEdit, GWL_WNDPROC, (LONG)FindEditSubclassProc);
+    g_findReplaceEditOldProc = (WNDPROC)SetWindowLongW(
+        g_findReplaceEdit, GWL_WNDPROC, (LONG)FindEditSubclassProc);
+}
+
+static void LayoutFindBar(int W)
+{
+    int margin = 8;
+    int y1, y2, xClose, xToggle, xCase, xRegex, xNext, xPrev, xInfo;
+    int editX, editW, repEditW;
+
+    if (!g_findPanel) return;
+    y1 = HEADER_H + 4;
+    y2 = HEADER_H + FIND_BAR_H + 4;
+
+    MoveWindow(g_findPanel, 0, HEADER_H, W, FIND_BAR_H * 2, TRUE);
+
+    xClose = W - margin - 30;
+    xToggle = xClose - 6 - 88;
+    xCase = xToggle - 4 - 40;
+    xRegex = xCase - 4 - 42;
+    xNext = xRegex - 8 - 60;
+    xPrev = xNext - 4 - 60;
+    xInfo = xPrev - 6 - 92;
+    editX = margin;
+    editW = xInfo - editX - 6;
+    if (editW < 60) editW = 60;
+
+    MoveWindow(g_findEdit, editX, y1, editW, 26, TRUE);
+    MoveWindow(g_findInfo, xInfo, y1, 92, 26, TRUE);
+    MoveWindow(g_findPrevBtn, xPrev, y1, 60, 26, TRUE);
+    MoveWindow(g_findNextBtn, xNext, y1, 60, 26, TRUE);
+    MoveWindow(g_findRegexBtn, xRegex, y1, 42, 26, TRUE);
+    MoveWindow(g_findCaseBtn, xCase, y1, 40, 26, TRUE);
+    MoveWindow(g_findToggleBtn, xToggle, y1, 88, 26, TRUE);
+    MoveWindow(g_findCloseBtn, xClose, y1, 30, 26, TRUE);
+
+    MoveWindow(g_findReplaceAllBtn, W - margin - 96, y2, 96, 26, TRUE);
+    MoveWindow(g_findReplaceBtn, W - margin - 96 - 6 - 88, y2, 88, 26, TRUE);
+    repEditW = W - margin - 96 - 6 - 88 - 6 - margin;
+    if (repEditW < 60) repEditW = 60;
+    MoveWindow(g_findReplaceEdit, margin, y2, repEditW, 26, TRUE);
+
+    ShowWindow(g_findPanel, SW_SHOW);
+    /* Keep the background strip behind all of its sibling controls. */
+    SetWindowPos(g_findPanel, HWND_BOTTOM, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    ShowWindow(g_findEdit, SW_SHOW);
+    ShowWindow(g_findInfo, SW_SHOW);
+    ShowWindow(g_findPrevBtn, SW_SHOW);
+    ShowWindow(g_findNextBtn, SW_SHOW);
+    ShowWindow(g_findRegexBtn, SW_SHOW);
+    ShowWindow(g_findCaseBtn, SW_SHOW);
+    ShowWindow(g_findToggleBtn, SW_SHOW);
+    ShowWindow(g_findCloseBtn, SW_SHOW);
+    if (g_findExpanded) {
+        ShowWindow(g_findReplaceEdit, SW_SHOW);
+        ShowWindow(g_findReplaceBtn, SW_SHOW);
+        ShowWindow(g_findReplaceAllBtn, SW_SHOW);
+    } else {
+        ShowWindow(g_findReplaceEdit, SW_HIDE);
+        ShowWindow(g_findReplaceBtn, SW_HIDE);
+        ShowWindow(g_findReplaceAllBtn, SW_HIDE);
+    }
+    InvalidateRect(g_findToggleBtn, NULL, TRUE);
+}
+
+static void FindUpdateInfo(void)
+{
+    char buf[64];
+    if (!g_findInfo) return;
+    if (g_findCount > 0 && g_findCurrent >= 0) {
+        wsprintfA(buf, Tr("find.matches", "%d/%d"),
+                  g_findCurrent + 1, g_findCount);
+        ControlSetTextUtf8(g_findInfo, buf);
+    } else if (g_findCount == 0) {
+        ControlSetTextUtf8(g_findInfo, Tr("find.no_results", "No matches"));
+    } else {
+        ControlSetTextUtf8(g_findInfo, "");
+    }
+}
+
+static void FindApplyMarks(HWND edit, const WCHAR *text, int textLen)
+{
+    DWORD selStart = 0, selEnd = 0;
+    int i;
+    COLORREF normal = g_darkMode ? RGB(86, 72, 26) : RGB(255, 236, 140);
+    COLORREF current = g_darkMode ? RGB(156, 96, 24) : RGB(255, 168, 64);
+
+    (void)text;
+    (void)textLen;
+    if (!edit || !IsWindow(edit)) return;
+    SendMessageW(edit, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+    FindClearMarks(edit);
+    for (i = 0; i < g_findCount; ++i) {
+        FindSetBackground(edit, g_findMatches[i].start, g_findMatches[i].end,
+                          i == g_findCurrent ? current : normal);
+    }
+    SendMessageW(edit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
+    SendMessageW(edit, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(edit, NULL, TRUE);
+}
+
+static int WideMatchAt(const WCHAR *text, int textLen, int pos,
+                       const WCHAR *pat, int patLen, BOOL caseSensitive)
+{
+    int i;
+    if (pos + patLen > textLen) return 0;
+    for (i = 0; i < patLen; ++i) {
+        WCHAR a = text[pos + i], b = pat[i];
+        if (!caseSensitive) {
+            if (a >= 'A' && a <= 'Z') a = (WCHAR)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (WCHAR)(b + 32);
+        }
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static void FindFreeMatches(void)
+{
+    if (g_findMatches) {
+        free(g_findMatches);
+        g_findMatches = NULL;
+    }
+    g_findCount = 0;
+    g_findCurrent = -1;
+}
+
+static void FindAddMatch(int start, int end)
+{
+    JMatchRange *grown = (JMatchRange *)realloc(
+        g_findMatches, (size_t)(g_findCount + 1) * sizeof(JMatchRange));
+    if (!grown) return;
+    g_findMatches = grown;
+    g_findMatches[g_findCount].start = start;
+    g_findMatches[g_findCount].end = end;
+    g_findCount++;
+}
+
+static void FindRefresh(BOOL selectNearest)
+{
+    Doc *d = ActiveDoc();
+    WCHAR *pattern = NULL;
+    int patLen = 0;
+    WCHAR *text = NULL;
+    int textLen = 0;
+    DWORD selStart = 0, selEnd = 0;
+
+    if (!g_findVisible || !g_findEdit || g_findUpdating) return;
+    g_findUpdating = TRUE;
+    g_findStale = FALSE;
+    FindFreeMatches();
+
+    if (!d || !d->edit || !IsWindow(d->edit)) {
+        FindUpdateInfo();
+        g_findUpdating = FALSE;
+        return;
+    }
+    pattern = ControlGetTextWide(g_findEdit, &patLen);
+    if (!pattern || patLen == 0) {
+        FindClearMarks(d->edit);
+        if (pattern) free(pattern);
+        FindUpdateInfo();
+        g_findUpdating = FALSE;
+        return;
+    }
+
+    text = EditorGetTextWide(d->edit, &textLen);
+    if (!text) {
+        free(pattern);
+        FindUpdateInfo();
+        g_findUpdating = FALSE;
+        return;
+    }
+
+    if (g_findRegex) {
+        char err[128];
+        JRegex *rx = JRegex_Compile(pattern, g_findCaseSensitive ? 1 : 0,
+                                    err, sizeof(err));
+        if (!rx) {
+            FindClearMarks(d->edit);
+            ControlSetTextUtf8(g_findInfo,
+                Tr("find.invalid_regex", "Invalid regex"));
+            free(text);
+            free(pattern);
+            g_findUpdating = FALSE;
+            return;
+        }
+        {
+            int pos = 0;
+            while (pos <= textLen && g_findCount < 200000) {
+                int s = 0, e = 0;
+                if (!JRegex_Search(rx, text, textLen, pos, &s, &e)) break;
+                FindAddMatch(s, e);
+                if (e > s) pos = e;
+                else {
+                    if (s >= textLen) break;
+                    pos = s + 1;
+                }
+            }
+        }
+        JRegex_Free(rx);
+    } else {
+        int pos = 0;
+        while (pos <= textLen - patLen && g_findCount < 200000) {
+            if (WideMatchAt(text, textLen, pos, pattern, patLen,
+                            g_findCaseSensitive)) {
+                FindAddMatch(pos, pos + patLen);
+                pos += patLen > 0 ? patLen : 1;
+            } else {
+                ++pos;
+            }
+        }
+    }
+
+    SendMessageW(d->edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+    if (g_findCount > 0) {
+        int i, idx = -1;
+        for (i = 0; i < g_findCount; ++i) {
+            if (g_findMatches[i].start >= (int)selEnd) { idx = i; break; }
+        }
+        if (idx < 0) idx = 0;
+        g_findCurrent = idx;
+        if (selectNearest) {
+            SendMessageW(d->edit, EM_SETSEL,
+                         (WPARAM)g_findMatches[idx].start,
+                         (LPARAM)g_findMatches[idx].end);
+            SendMessageW(d->edit, EM_SCROLLCARET, 0, 0);
+        }
+        FindApplyMarks(d->edit, text, textLen);
+    } else {
+        FindClearMarks(d->edit);
+    }
+    FindUpdateInfo();
+
+    free(text);
+    free(pattern);
+    g_findUpdating = FALSE;
+}
+
+static void FindStep(int dir)
+{
+    Doc *d;
+    DWORD selStart = 0, selEnd = 0;
+    int idx = -1, i;
+
+    if (!g_findVisible) return;
+    d = ActiveDoc();
+    if (!d || !d->edit) return;
+    if (g_findCount == 0) {
+        FindRefresh(FALSE);
+        if (g_findCount == 0) return;
+    }
+    SendMessageW(d->edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+
+    if (g_findCurrent >= 0 && g_findCurrent < g_findCount &&
+        (int)selStart == g_findMatches[g_findCurrent].start &&
+        (int)selEnd == g_findMatches[g_findCurrent].end) {
+        idx = g_findCurrent;
+    }
+
+    if (dir > 0) {
+        if (idx >= 0) idx = (idx + 1) % g_findCount;
+        else {
+            for (i = 0; i < g_findCount; ++i) {
+                if (g_findMatches[i].start >= (int)selEnd) { idx = i; break; }
+            }
+            if (idx < 0) idx = 0;
+        }
+    } else {
+        if (idx >= 0) idx = (idx - 1 + g_findCount) % g_findCount;
+        else {
+            for (i = g_findCount - 1; i >= 0; --i) {
+                if (g_findMatches[i].end <= (int)selStart) { idx = i; break; }
+            }
+            if (idx < 0) idx = g_findCount - 1;
+        }
+    }
+    g_findCurrent = idx;
+    SendMessageW(d->edit, EM_SETSEL, (WPARAM)g_findMatches[idx].start,
+                 (LPARAM)g_findMatches[idx].end);
+    SendMessageW(d->edit, EM_SCROLLCARET, 0, 0);
+    FindApplyMarks(d->edit, NULL, 0);
+    FindUpdateInfo();
+}
+
+static void AfterFindDocUpdate(Doc *d)
+{
+    if (!d || !d->edit) return;
+    d->mdDirty = TRUE;
+    d->historyDirty = TRUE;
+    d->lastEditTick = GetTickCount();
+    if (d->largeMode) {
+        d->historyDirty = FALSE;
+        d->largeLenDirty = TRUE;
+        d->modified = TRUE;
+    } else if (HistSnapshotEditor(d)) {
+        d->historyDirty = FALSE;
+        if (d->savedHash[0])
+            d->modified = strcmp(d->curHash, d->savedHash) != 0;
+        else
+            d->modified = TRUE;
+    }
+    SendMessageW(d->edit, EM_SETMODIFY, FALSE, 0);
+    d->editSignature = EditorSignature(d->edit);
+    RefreshTab(FindEdit(d->edit));
+    UpdateTitle();
+    UpdateStatus();
+    if (!d->largeMode) ApplyEditorHighlight(d->edit, d->path, g_darkMode);
+    ApplyMainMenu();
+}
+
+static void FindReplaceOne(void)
+{
+    Doc *d = ActiveDoc();
+    WCHAR *text = NULL, *repl = NULL;
+    int textLen = 0, replLen = 0;
+    DWORD selStart = 0, selEnd = 0;
+    int start, end;
+
+    if (!g_findVisible || !d || !d->edit) return;
+    if (g_findCount == 0) FindRefresh(FALSE);
+    if (g_findCount == 0 || g_findCurrent < 0) return;
+
+    start = g_findMatches[g_findCurrent].start;
+    end = g_findMatches[g_findCurrent].end;
+    SendMessageW(d->edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+    if ((int)selStart != start || (int)selEnd != end) {
+        SendMessageW(d->edit, EM_SETSEL, (WPARAM)start, (LPARAM)end);
+    }
+
+    repl = ControlGetTextWide(g_findReplaceEdit, &replLen);
+    if (!repl) replLen = 0;
+
+    /* Replace current match. An empty replacement string is valid. */
+    SendMessageW(d->edit, EM_SETSEL, (WPARAM)start, (LPARAM)end);
+    SendMessageW(d->edit, EM_REPLACESEL, TRUE, (LPARAM)(repl ? repl : L""));
+    SendMessageW(d->edit, EM_SCROLLCARET, 0, 0);
+    if (repl) free(repl);
+
+    AfterFindDocUpdate(d);
+    g_findUpdating = FALSE;
+    FindRefresh(TRUE);
+}
+
+static void FindReplaceAll(void)
+{
+    Doc *d = ActiveDoc();
+    WCHAR *repl = NULL, *text = NULL, *out = NULL;
+    int replLen = 0, textLen = 0, i, pos = 0, outLen = 0;
+    int extra;
+
+    if (!g_findVisible || !d || !d->edit) return;
+    FindRefresh(FALSE);
+    if (g_findCount == 0) return;
+
+    repl = ControlGetTextWide(g_findReplaceEdit, &replLen);
+    if (!repl) { replLen = 0; repl = (WCHAR *)calloc(1, sizeof(WCHAR)); }
+    text = EditorGetTextWide(d->edit, &textLen);
+    if (!text || !repl) {
+        if (text) free(text);
+        if (repl) free(repl);
+        return;
+    }
+    extra = g_findCount * (replLen + 1);
+    out = (WCHAR *)malloc(((size_t)textLen + (size_t)extra + 2) * sizeof(WCHAR));
+    if (!out) {
+        free(text);
+        free(repl);
+        return;
+    }
+    for (i = 0; i < g_findCount; ++i) {
+        int s = g_findMatches[i].start;
+        int e = g_findMatches[i].end;
+        if (s < pos) continue;
+        if (s > pos) {
+            memcpy(out + outLen, text + pos, (size_t)(s - pos) * sizeof(WCHAR));
+            outLen += s - pos;
+        }
+        if (replLen > 0) {
+            memcpy(out + outLen, repl, (size_t)replLen * sizeof(WCHAR));
+            outLen += replLen;
+        }
+        pos = e;
+    }
+    if (pos < textLen) {
+        memcpy(out + outLen, text + pos, (size_t)(textLen - pos) * sizeof(WCHAR));
+        outLen += textLen - pos;
+    }
+    out[outLen] = 0;
+
+    HistCheckpoint(d);
+    d->restoring = TRUE;
+    EditorSetTextWide(d->edit, out);
+    SendMessageW(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
+    d->restoring = FALSE;
+
+    free(out);
+    free(text);
+    free(repl);
+
+    AfterFindDocUpdate(d);
+    FindRefresh(TRUE);
+}
+
+static void FindCloseBar(void)
+{
+    Doc *d = ActiveDoc();
+    if (!g_findVisible) return;
+    if (d && d->edit && IsWindow(d->edit)) FindClearMarks(d->edit);
+    FindFreeMatches();
+    g_findVisible = FALSE;
+    g_findExpanded = FALSE;
+    g_findStale = FALSE;
+    if (g_findPanel) ShowWindow(g_findPanel, SW_HIDE);
+    {
+        HWND ctrls[] = { g_findEdit, g_findReplaceEdit, g_findPrevBtn,
+            g_findNextBtn, g_findCaseBtn, g_findRegexBtn, g_findToggleBtn,
+            g_findCloseBtn, g_findReplaceBtn, g_findReplaceAllBtn,
+            g_findInfo };
+        int i;
+        for (i = 0; i < (int)(sizeof(ctrls) / sizeof(ctrls[0])); ++i)
+            if (ctrls[i]) ShowWindow(ctrls[i], SW_HIDE);
+    }
+    Layout();
+    ApplyMainMenu();
+    if (d && d->edit) SetFocus(d->edit);
+}
+
+static void FindShow(int expandReplace)
+{
+    Doc *d = ActiveDoc();
+    g_findUpdating = TRUE;
+    FindEnsureControls();
+    if (!g_findEdit) { g_findUpdating = FALSE; return; }
+
+    if (!g_findVisible && d && d->edit) {
+        DWORD selStart = 0, selEnd = 0;
+        SendMessageW(d->edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+        if ((int)selEnd > (int)selStart && (int)(selEnd - selStart) <= 200) {
+            int textLen = 0;
+            WCHAR *text = EditorGetTextWide(d->edit, &textLen);
+            if (text && (int)selEnd <= textLen) {
+                int len = (int)(selEnd - selStart);
+                int i;
+                BOOL singleLine = TRUE;
+                for (i = 0; i < len; ++i) {
+                    if (text[selStart + i] == '\r' || text[selStart + i] == '\n') {
+                        singleLine = FALSE;
+                        break;
+                    }
+                }
+                if (singleLine) {
+                    WCHAR *tmp = (WCHAR *)malloc(((size_t)len + 1) * sizeof(WCHAR));
+                    if (tmp) {
+                        memcpy(tmp, text + selStart, (size_t)len * sizeof(WCHAR));
+                        tmp[len] = 0;
+                        SetWindowTextW(g_findEdit, tmp);
+                        free(tmp);
+                    }
+                }
+            }
+            if (text) free(text);
+        }
+    } else if (g_findVisible && expandReplace) {
+        /* keep existing query */
+    }
+
+    g_findVisible = TRUE;
+    g_findExpanded = expandReplace ? TRUE : FALSE;
+    g_findUpdating = FALSE;
+
+    Layout();
+    InvalidateRect(g_findPanel, NULL, TRUE);
+    {
+        HWND all[] = { g_findPrevBtn, g_findNextBtn, g_findCaseBtn,
+            g_findRegexBtn, g_findToggleBtn, g_findCloseBtn, g_findInfo,
+            g_findEdit, g_findReplaceEdit, g_findReplaceBtn,
+            g_findReplaceAllBtn };
+        int i;
+        for (i = 0; i < (int)(sizeof(all) / sizeof(all[0])); ++i)
+            if (all[i]) InvalidateRect(all[i], NULL, TRUE);
+    }
+    ApplyMainMenu();
+    SetFocus(g_findEdit);
+    SendMessageW(g_findEdit, EM_SETSEL, 0, -1);
+    FindRefresh(TRUE);
+}
+
+static BOOL FindHandleCommand(HWND hwnd, WPARAM wp, LPARAM lp, int code)
+{
+    int id = (int)LOWORD(wp);
+    (void)hwnd;
+
+    if (id < IDC_FIND_PANEL || id > IDC_FIND_INFO) return FALSE;
+
+    if (code == EN_CHANGE) {
+        if ((HWND)lp == g_findEdit || (HWND)lp == g_findReplaceEdit) {
+            if (!g_findUpdating && g_findVisible) FindRefresh(FALSE);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (id == IDC_FIND_PANEL || id == IDC_FIND_EDIT ||
+        id == IDC_FIND_REPLACE_EDIT || id == IDC_FIND_INFO)
+        return TRUE;
+
+    if (id == IDC_FIND_PREV) { FindStep(-1); SetFocus(g_findEdit); return TRUE; }
+    if (id == IDC_FIND_NEXT) { FindStep(1); SetFocus(g_findEdit); return TRUE; }
+    if (id == IDC_FIND_TOGGLE) {
+        g_findExpanded = !g_findExpanded;
+        Layout();
+        SetFocus(g_findExpanded ? g_findReplaceEdit : g_findEdit);
+        return TRUE;
+    }
+    if (id == IDC_FIND_REGEX) {
+        g_findRegex = !g_findRegex;
+        InvalidateRect(g_findRegexBtn, NULL, TRUE);
+        FindRefresh(FALSE);
+        SetFocus(g_findEdit);
+        return TRUE;
+    }
+    if (id == IDC_FIND_CASE) {
+        g_findCaseSensitive = !g_findCaseSensitive;
+        InvalidateRect(g_findCaseBtn, NULL, TRUE);
+        FindRefresh(FALSE);
+        SetFocus(g_findEdit);
+        return TRUE;
+    }
+    if (id == IDC_FIND_CLOSE) { FindCloseBar(); return TRUE; }
+    if (id == IDC_FIND_REPLACE) { FindReplaceOne(); SetFocus(g_findEdit); return TRUE; }
+    if (id == IDC_FIND_REPLACE_ALL) { FindReplaceAll(); SetFocus(g_findEdit); return TRUE; }
+    return TRUE;
+}
+
+static void FindThemeChanged(void)
+{
+    HWND all[] = { g_findPanel, g_findPrevBtn, g_findNextBtn, g_findCaseBtn,
+        g_findRegexBtn, g_findToggleBtn, g_findCloseBtn, g_findInfo,
+        g_findEdit, g_findReplaceEdit, g_findReplaceBtn, g_findReplaceAllBtn };
+    int i;
+    for (i = 0; i < (int)(sizeof(all) / sizeof(all[0])); ++i) {
+        if (all[i]) InvalidateRect(all[i], NULL, TRUE);
+    }
+    if (g_findVisible) FindRefresh(FALSE);
+}
+
+static void FindNotifyDocChanged(HWND edit)
+{
+    (void)edit;
+    if (g_findVisible) g_findStale = TRUE;
+}
+
+static void FindClearOnEdit(HWND edit)
+{
+    if (edit && IsWindow(edit)) FindClearMarks(edit);
+}
+
+static void JsonFormatBuiltin(void)
+{
+    Doc *d = ActiveDoc();
+    char *text, *formatted;
+    int errLine = 0, errCol = 0;
+    const char *errMsg = NULL;
+    char msg[512];
+
+    if (!d || !d->edit) {
+        JMessageBox(g_hMain, Tr("msg.no_doc", "Open a document first."),
+                    APP_NAME, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    text = EditorGetTextUtf8(d->edit);
+    if (!text) return;
+    formatted = JsonFormatString(text, &errLine, &errCol, &errMsg);
+    if (!formatted) {
+        wsprintfA(msg, Tr("json.error_format",
+                          "Line %d, column %d: %s"),
+                  errLine, errCol, errMsg ? errMsg : "Invalid JSON");
+        JMessageBox(g_hMain, msg, Tr("json.error_title", "JSON Format"),
+                    MB_OK | MB_ICONERROR);
+        free(text);
+        return;
+    }
+    if (strcmp(text, formatted) == 0) {
+        free(text);
+        free(formatted);
+        return;
+    }
+    free(text);
+
+    HistCheckpoint(d);
+    d->restoring = TRUE;
+    EditorSetTextUtf8(d->edit, formatted);
+    SendMessageW(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
+    d->restoring = FALSE;
+    free(formatted);
+
+    d->mdDirty = TRUE;
+    d->historyDirty = TRUE;
+    d->lastEditTick = GetTickCount();
+    if (d->largeMode) {
+        d->historyDirty = FALSE;
+        d->largeLenDirty = TRUE;
+        d->modified = TRUE;
+    } else if (HistSnapshotEditor(d)) {
+        d->historyDirty = FALSE;
+        if (d->savedHash[0])
+            d->modified = strcmp(d->curHash, d->savedHash) != 0;
+        else
+            d->modified = TRUE;
+    }
+    SendMessageW(d->edit, EM_SETMODIFY, FALSE, 0);
+    d->editSignature = EditorSignature(d->edit);
+    RefreshTab(FindEdit(d->edit));
+    UpdateTitle();
+    UpdateStatus();
+    ApplyEditorHighlight(d->edit, d->path, g_darkMode);
+    ApplyMainMenu();
+    if (g_findVisible) FindRefresh(FALSE);
 }
 
 static void ApplyWordWrap(BOOL enabled)
@@ -3302,6 +5147,9 @@ static HMENU BuildEditMenu(void)
     AppendMenuA(m, MF_SEPARATOR, 0, NULL);
     AppendMenuA(m, MF_STRING, ID_EDIT_SELECT_ALL,
                 Tr("edit.select_all", "Select &All\tCtrl+A"));
+    AppendMenuA(m, MF_STRING | (g_findVisible ? MF_CHECKED : 0),
+                ID_EDIT_FIND,
+                Tr("edit.find", "Find / Replace...\tCtrl+F"));
     AppendMenuA(m, MF_SEPARATOR, 0, NULL);
     AppendMenuA(m, MF_STRING, ID_EDIT_ZOOM_OUT,
                 Tr("edit.zoom_out", "Decrease Font\tCtrl+-"));
@@ -3339,6 +5187,19 @@ static HMENU BuildProgramMenu(void)
     return m;
 }
 
+/* Toolchain settings dialog metrics. Keep the three columns aligned across
+   the window creation code and LayoutToolPage. */
+#define TOOLS_CLIENT_W 600
+#define TOOLS_MARGIN 16
+#define TOOLS_LABEL_W 120
+#define TOOLS_COL_GAP 10
+#define TOOLS_BROWSE_W 50
+#define TOOLS_CONTENT_W (TOOLS_CLIENT_W - TOOLS_MARGIN * 2)
+#define TOOLS_LABEL_X TOOLS_MARGIN
+#define TOOLS_EDIT_X (TOOLS_LABEL_X + TOOLS_LABEL_W + TOOLS_COL_GAP)
+#define TOOLS_BROWSE_X (TOOLS_CLIENT_W - TOOLS_MARGIN - TOOLS_BROWSE_W)
+#define TOOLS_EDIT_W (TOOLS_BROWSE_X - TOOLS_COL_GAP - TOOLS_EDIT_X)
+
 static LRESULT CALLBACK ToolsWndProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp);
 
 static void ShowToolsDialog(void)
@@ -3348,7 +5209,7 @@ static void ShowToolsDialog(void)
     HWND dlg;
     MSG msg;
     RECT rc;
-    RECT clientRect = {0, 0, 780, 500};
+    RECT clientRect = {0, 0, TOOLS_CLIENT_W, 500};
     DWORD dlgStyle = WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE;
     DWORD dlgExStyle = WS_EX_DLGMODALFRAME;
     int x, y, w, h;
@@ -3854,27 +5715,25 @@ static void BuildArgsText(const char **keys, int count,
 static void LayoutToolPage(HWND dlg)
 {
     int i, row;
-    const int rowX = 16;
-    const int rowW = 744;
     const int startY = 54;
 
     row = 0;
     for (i = 0; i < TOOL_COUNT; ++i) {
         BOOL visible = ToolCategory(g_tools[i].key) == g_toolPage;
         int y = startY + row * 28;
-        int cmd = SWP_NOZORDER | SWP_NOACTIVATE;
 
         ShowWindow(g_cfgLabels[i], visible ? SW_SHOW : SW_HIDE);
         ShowWindow(g_cfgEdits[i], visible ? SW_SHOW : SW_HIDE);
         ShowWindow(g_cfgBrowses[i], visible ? SW_SHOW : SW_HIDE);
         if (visible) {
-            MoveWindow(g_cfgLabels[i], rowX, y + 4, 230, 20, TRUE);
-            MoveWindow(g_cfgEdits[i], 250, y, 454, 24, TRUE);
-            MoveWindow(g_cfgBrowses[i], 710, y, 50, 24, TRUE);
+            MoveWindow(g_cfgLabels[i], TOOLS_LABEL_X, y + 4,
+                       TOOLS_LABEL_W, 20, TRUE);
+            MoveWindow(g_cfgEdits[i], TOOLS_EDIT_X, y,
+                       TOOLS_EDIT_W, 24, TRUE);
+            MoveWindow(g_cfgBrowses[i], TOOLS_BROWSE_X, y,
+                       TOOLS_BROWSE_W, 24, TRUE);
             ++row;
         }
-        (void)rowW;
-        (void)cmd;
     }
 
     ShowWindow(g_runArgsLabel, g_toolPage == 0 ? SW_SHOW : SW_HIDE);
@@ -3926,6 +5785,31 @@ static void DrawPageButton(DRAWITEMSTRUCT *dis, BOOL selected)
     DeleteObject(brush);
 }
 
+static void ToolDisplayName(const ToolDef *tool, char *out, int outSize)
+{
+    const char *src = Tr(tool->labelKey, tool->exe);
+    char *openParen;
+    char *wideParen;
+    char *end;
+
+    lstrcpynA(out, src, outSize);
+    openParen = strchr(out, '(');
+    wideParen = strstr(out, "\xEF\xBC\x88"); /* UTF-8 full-width left paren */
+    if (wideParen && (!openParen || wideParen < openParen))
+        openParen = wideParen;
+    if (openParen) {
+        end = out + strlen(out);
+        if ((end > openParen && end[-1] == ')') ||
+            (end - out >= 3 &&
+             lstrcmpA(end - 3, "\xEF\xBC\x89") == 0)) {
+            *openParen = '\0';
+            end = openParen;
+            while (end > out && (end[-1] == ' ' || end[-1] == '\t'))
+                *--end = '\0';
+        }
+    }
+}
+
 static LRESULT CALLBACK ToolsWndProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 {
     int i;
@@ -3954,21 +5838,23 @@ static LRESULT CALLBACK ToolsWndProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         for (i = 0; i < TOOL_COUNT; ++i) {
-            g_cfgLabels[i] = CreateWindowA("STATIC",
-                Tr(g_tools[i].labelKey, g_tools[i].exe),
+            char label[128];
+            ToolDisplayName(&g_tools[i], label, sizeof(label));
+            g_cfgLabels[i] = CreateWindowA("STATIC", label,
                 WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
-                16, 54, 230, 20, dlg, NULL, g_hInst, NULL);
+                TOOLS_LABEL_X, 54, TOOLS_LABEL_W, 20,
+                dlg, NULL, g_hInst, NULL);
             SendMessageA(g_cfgLabels[i], WM_SETFONT, (WPARAM)g_uiFont, TRUE);
 
             g_cfgEdits[i] = CreateWindowA("EDIT", g_tools[i].path,
                 WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-                250, 54, 454, 24, dlg,
+                TOOLS_EDIT_X, 54, TOOLS_EDIT_W, 24, dlg,
                 (HMENU)(INT_PTR)(IDC_CFG_BASE + i), g_hInst, NULL);
             SendMessageA(g_cfgEdits[i], WM_SETFONT, (WPARAM)g_uiFont, TRUE);
 
             g_cfgBrowses[i] = CreateWindowA("BUTTON", "...",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                710, 54, 50, 24, dlg,
+                TOOLS_BROWSE_X, 54, TOOLS_BROWSE_W, 24, dlg,
                 (HMENU)(INT_PTR)(IDC_BROWSE_BASE + i),
                 g_hInst, NULL);
             SendMessageA(g_cfgBrowses[i], WM_SETFONT, (WPARAM)g_uiFont, TRUE);
@@ -3977,8 +5863,8 @@ static LRESULT CALLBACK ToolsWndProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         g_runArgsLabel = CreateWindowA("STATIC",
             Tr("tools.run_args",
                "Run arguments (one language per line, e.g. java=--enable-preview)"),
-            WS_CHILD | WS_VISIBLE, 16, bottomY, 744, 20,
-            dlg, NULL, g_hInst, NULL);
+            WS_CHILD | WS_VISIBLE, TOOLS_MARGIN, bottomY,
+            TOOLS_CONTENT_W, 20, dlg, NULL, g_hInst, NULL);
         SendMessageA(g_runArgsLabel, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
 
         BuildArgsText(g_runArgKeys,
@@ -3987,23 +5873,23 @@ static LRESULT CALLBACK ToolsWndProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         g_runArgsEdit = CreateWindowA("EDIT", args,
             WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE |
             ES_AUTOVSCROLL | WS_VSCROLL,
-            16, bottomY + 22, 744, 92, dlg, (HMENU)IDC_ARGS_EDIT,
-            g_hInst, NULL);
+            TOOLS_MARGIN, bottomY + 22, TOOLS_CONTENT_W, 92,
+            dlg, (HMENU)IDC_ARGS_EDIT, g_hInst, NULL);
         SendMessageA(g_runArgsEdit, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
         ApplyControlScrollTheme(g_runArgsEdit);
 
         g_runHint = CreateWindowA("STATIC",
             Tr("tools.run_hint",
                "Run uses the runner path for the file extension. Arguments are appended after the source/output file."),
-            WS_CHILD | WS_VISIBLE, 16, bottomY + 118, 744, 58,
-            dlg, NULL, g_hInst, NULL);
+            WS_CHILD | WS_VISIBLE, TOOLS_MARGIN, bottomY + 118,
+            TOOLS_CONTENT_W, 58, dlg, NULL, g_hInst, NULL);
         SendMessageA(g_runHint, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
 
         g_compileArgsLabel = CreateWindowA("STATIC",
             Tr("tools.compile_args",
                "Compile arguments (one tool per line, e.g. javac=-encoding UTF-8)"),
-            WS_CHILD | WS_VISIBLE, 16, bottomY, 744, 20,
-            dlg, NULL, g_hInst, NULL);
+            WS_CHILD | WS_VISIBLE, TOOLS_MARGIN, bottomY,
+            TOOLS_CONTENT_W, 20, dlg, NULL, g_hInst, NULL);
         SendMessageA(g_compileArgsLabel, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
 
         BuildArgsText(g_compileArgKeys,
@@ -4012,23 +5898,23 @@ static LRESULT CALLBACK ToolsWndProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         g_compileArgsEdit = CreateWindowA("EDIT", args,
             WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE |
             ES_AUTOVSCROLL | WS_VSCROLL,
-            16, bottomY + 22, 744, 92, dlg, (HMENU)IDC_COMPILE_ARGS_EDIT,
-            g_hInst, NULL);
+            TOOLS_MARGIN, bottomY + 22, TOOLS_CONTENT_W, 92,
+            dlg, (HMENU)IDC_COMPILE_ARGS_EDIT, g_hInst, NULL);
         SendMessageA(g_compileArgsEdit, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
         ApplyControlScrollTheme(g_compileArgsEdit);
 
         g_compileHint = CreateWindowA("STATIC",
             Tr("tools.compile_hint",
                "Compile only invokes javac/gcc/rustc/go build/tsc or package build profiles."),
-            WS_CHILD | WS_VISIBLE, 16, bottomY + 118, 744, 58,
-            dlg, NULL, g_hInst, NULL);
+            WS_CHILD | WS_VISIBLE, TOOLS_MARGIN, bottomY + 118,
+            TOOLS_CONTENT_W, 58, dlg, NULL, g_hInst, NULL);
         SendMessageA(g_compileHint, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
 
         g_envHint = CreateWindowA("STATIC",
             Tr("tools.env_hint",
                "Maven, Git, npm project commands and formatters are external environment tools.\r\n\r\nThey are invoked from the Code/Git/Format menus with built-in command profiles. No per-language run arguments are needed here."),
-            WS_CHILD | WS_VISIBLE, 16, bottomY + 8, 744, 150,
-            dlg, NULL, g_hInst, NULL);
+            WS_CHILD | WS_VISIBLE, TOOLS_MARGIN, bottomY + 8,
+            TOOLS_CONTENT_W, 150, dlg, NULL, g_hInst, NULL);
         SendMessageA(g_envHint, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
 
         h = CreateWindowA("BUTTON", Tr("dlg.ok", "OK"),
@@ -4078,6 +5964,8 @@ static LRESULT CALLBACK ToolsWndProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             char v[MAX_PATH];
             for (i = 0; i < TOOL_COUNT; ++i) {
                 GetWindowTextA(g_cfgEdits[i], v, MAX_PATH);
+                if (!v[0])
+                    lstrcpynA(v, g_tools[i].exe, MAX_PATH);
                 lstrcpynA(g_tools[i].path, v, MAX_PATH);
                 IniWrite("Tools", g_tools[i].key, v);
             }
@@ -4349,36 +6237,6 @@ static LRESULT CALLBACK TabSubclassProc(HWND hwnd, UINT msg,
     return CallWindowProcA(g_oldTabProc, hwnd, msg, wp, lp);
 }
 
-static LRESULT CALLBACK OutputSubclassProc(HWND hwnd, UINT msg,
-                                           WPARAM wp, LPARAM lp)
-{
-    if (msg == WM_GETDLGCODE)
-        return DLGC_WANTALLKEYS | DLGC_WANTCHARS;
-
-    if (msg == WM_CHAR) {
-        if (wp == '\r') {
-            TerminalSendLine();
-            return 0;
-        }
-        if (wp == '\b') {
-            TerminalBackspace();
-            return 0;
-        }
-        if (wp >= 32 && wp < 127) {
-            TerminalChar((char)wp);
-            return 0;
-        }
-    }
-
-    if (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_BACK)) {
-        if (wp == VK_BACK)
-            TerminalBackspace();
-        return 0;
-    }
-
-    return CallWindowProcA(g_oldOutputProc, hwnd, msg, wp, lp);
-}
-
 static void PaintMenuBarTrailing(HWND hwnd)
 {
     HMENU menu = GetMenu(hwnd);
@@ -4462,8 +6320,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SendMessageA(g_status[i], WM_SETFONT, (WPARAM)g_uiFont, TRUE);
         }
 
-        g_outFont = MakeMonoFont(12);
-
         g_outTitle = CreateWindowA("STATIC", "",
             WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
             0, 0, 100, OUT_TITLE_H, hwnd, NULL, g_hInst, NULL);
@@ -4477,14 +6333,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             WS_CHILD | BS_OWNERDRAW, 0, 0, 64, 22, hwnd,
             (HMENU)(INT_PTR)(ID_RUN_OUTPUT + 11), g_hInst, NULL);
 
-        g_outEdit = CreateWindowExA(0, "EDIT", "",
-            WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY |
-            WS_VSCROLL | WS_HSCROLL,
-            0, OUT_TITLE_H, 100, 100, hwnd, (HMENU)IDC_OUT_EDIT,
-            g_hInst, NULL);
-        SendMessageA(g_outEdit, WM_SETFONT, (WPARAM)g_outFont, TRUE);
-        g_oldOutputProc = (WNDPROC)SetWindowLongA(
-            g_outEdit, GWL_WNDPROC, (LONG)OutputSubclassProc);
+        g_outEdit = TermCreate(hwnd, g_hInst, IDC_OUT_EDIT);
+        TermSetCallbacks(g_outEdit, TerminalInputCallback,
+                         TerminalResizeCallback);
+        TermSetTheme(g_outEdit, g_darkMode);
 
         g_hPreview = MDPreviewCreate(g_hInst, hwnd, IDC_PREVIEW);
         SendMessageA(g_hPreview, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
@@ -4584,6 +6436,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SetBkColor(dc, g_darkMode ? RGB(30, 30, 30) : RGB(255, 255, 255));
             return (LRESULT)(g_darkMode ? g_consoleBrush : g_editorBrush);
         }
+        if (child == g_findEdit || child == g_findReplaceEdit) {
+            SetTextColor(dc, ThemeEditorFg());
+            SetBkColor(dc, ThemeEditorBg());
+            return (LRESULT)g_editorBrush;
+        }
+        if (child == g_findPanel) {
+            SetTextColor(dc, ThemeEditorFg());
+            SetBkColor(dc, g_darkMode ? RGB(37, 37, 38) : RGB(242, 243, 245));
+            return (LRESULT)(g_darkMode ? g_titleBrush : g_statusBrush);
+        }
+        if (child == g_findInfo) {
+            SetTextColor(dc, g_darkMode ? RGB(200, 200, 200) : RGB(80, 80, 80));
+            SetBkColor(dc, g_darkMode ? RGB(37, 37, 38) : RGB(242, 243, 245));
+            return (LRESULT)(g_darkMode ? g_titleBrush : g_statusBrush);
+        }
         for (i = 0; i < 4; ++i) if (child == g_status[i]) {
             SetTextColor(dc, ThemeStatusFg());
             SetBkColor(dc, ThemeStatusBg());
@@ -4609,6 +6476,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         id = (int)dis->CtlID;
 
         if (dis->CtlType == ODT_MENU && MenuSkinDraw(dis))
+            return TRUE;
+
+        if (FindHandleDrawItem(dis))
             return TRUE;
 
         if (dis->CtlType == ODT_TAB && g_hTab) {
@@ -4762,6 +6632,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         WORD code = HIWORD(wp);
         Doc *d = ActiveDoc();
 
+        if (FindHandleCommand(hwnd, wp, lp, (int)code)) return 0;
+
         if (code == EN_CHANGE) {
             int idx;
             if (g_suppressEditorChange)
@@ -4770,9 +6642,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (idx >= 0 && g_docs[idx].restoring)
                 return 0;
             if (idx >= 0) {
+                SendMessageW(g_docs[idx].edit, EM_SETMODIFY, FALSE, 0);
+                if (g_docs[idx].largeMode) g_docs[idx].largeLenDirty = TRUE;
+                g_docs[idx].editSignature = EditorSignature(g_docs[idx].edit);
                 g_docs[idx].lastEditTick = GetTickCount();
-                g_docs[idx].historyDirty = TRUE;
+                g_docs[idx].historyDirty = !g_docs[idx].largeMode;
                 g_docs[idx].mdDirty = TRUE;
+                if (g_findVisible) g_findStale = TRUE;
                 if (!g_docs[idx].modified) {
                     g_docs[idx].modified = TRUE;
                     RefreshTab(idx);
@@ -4809,6 +6685,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case ID_RUN_COMPILE: CompileActive(); return 0;
         case IDM_ACT_FORMAT:
         case ID_RUN_FORMAT: FormatActive(); return 0;
+        case ID_EDIT_FIND:
+            FindShow(g_findVisible ? !g_findExpanded : FALSE);
+            return 0;
+        case ID_FIND_NEXT:
+            if (!g_findVisible) FindShow(FALSE); else FindStep(1);
+            return 0;
+        case ID_FIND_PREV:
+            if (!g_findVisible) FindShow(FALSE); else FindStep(-1);
+            return 0;
         case IDM_ACT_OUTPUT:
         case ID_RUN_OUTPUT:
             if (g_outputVisible) {
@@ -4834,7 +6719,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 g_docs[idx].markdownMode = TRUE;
                 lstrcpynA(g_docs[idx].name, "new-markdown.md",
                           sizeof(g_docs[idx].name));
-                SetWindowTextA(g_docs[idx].edit, MDDefaultTemplate());
+                EditorSetTextUtf8(g_docs[idx].edit, MDDefaultTemplate());
                 g_docs[idx].editSignature = EditorSignature(g_docs[idx].edit);
                 g_docs[idx].mdDirty = TRUE;
                 g_docs[idx].modified = TRUE;
@@ -4872,31 +6757,86 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
 
-        case ID_EDIT_UNDO:
-            HistUndo(d);
+        case ID_EDIT_UNDO: {
+            HWND focus = GetFocus();
+            if (focus == g_outEdit) return 0;
+            if (focus == g_findEdit || focus == g_findReplaceEdit)
+                SendMessageW(focus, WM_UNDO, 0, 0);
+            else
+                HistUndo(d);
             return 0;
-        case ID_EDIT_REDO:
-            HistRedo(d);
+        }
+        case ID_EDIT_REDO: {
+            HWND focus = GetFocus();
+            if (focus == g_outEdit) return 0;
+            if (focus == g_findEdit || focus == g_findReplaceEdit)
+                SendMessageW(focus, 0x00B4, 0, 0); /* EM_REDO */
+            else
+                HistRedo(d);
             return 0;
-        case ID_EDIT_CUT:
-            if (d) SendMessageA(d->edit, WM_CUT, 0, 0);
+        }
+        case ID_EDIT_CUT: {
+            HWND focus = GetFocus();
+            if (focus == g_outEdit) return 0;
+            {
+                HWND target = (focus == g_findEdit || focus == g_findReplaceEdit)
+                                  ? focus : (d ? d->edit : NULL);
+                if (target) SendMessageW(target, WM_CUT, 0, 0);
+            }
             return 0;
-        case ID_EDIT_COPY:
-            if (d) SendMessageA(d->edit, WM_COPY, 0, 0);
+        }
+        case ID_EDIT_COPY: {
+            HWND focus = GetFocus();
+            if (focus == g_outEdit) {
+                TermCopySelection(g_outEdit);
+                return 0;
+            }
+            {
+                HWND target = (focus == g_findEdit || focus == g_findReplaceEdit)
+                                  ? focus : (d ? d->edit : NULL);
+                if (target) SendMessageW(target, WM_COPY, 0, 0);
+            }
             return 0;
-        case ID_EDIT_PASTE:
-            if (d) SendMessageA(d->edit, WM_PASTE, 0, 0);
+        }
+        case ID_EDIT_PASTE: {
+            HWND focus = GetFocus();
+            if (focus == g_outEdit) {
+                TermPasteClipboard(g_outEdit);
+                return 0;
+            }
+            {
+                HWND target = (focus == g_findEdit || focus == g_findReplaceEdit)
+                                  ? focus : (d ? d->edit : NULL);
+                if (target) SendMessageW(target, WM_PASTE, 0, 0);
+            }
             return 0;
-        case ID_EDIT_SELECT_ALL:
-            if (d) SendMessageA(d->edit, EM_SETSEL, 0, -1);
+        }
+        case ID_EDIT_SELECT_ALL: {
+            HWND focus = GetFocus();
+            if (focus == g_outEdit) {
+                TermSelectAll(g_outEdit);
+                return 0;
+            }
+            {
+                HWND target = (focus == g_findEdit || focus == g_findReplaceEdit)
+                                  ? focus : (d ? d->edit : NULL);
+                if (target) SendMessageW(target, EM_SETSEL, 0, -1);
+            }
             return 0;
+        }
         case ID_EDIT_ZOOM_OUT:
         case IDM_ACT_ZOOM_OUT:
-            ChangeZoom(-1);
+            if (GetFocus() == g_outEdit)
+                TermZoom(g_outEdit, -1);
+            else
+                ChangeZoom(-1);
             return 0;
         case ID_EDIT_ZOOM_IN:
         case IDM_ACT_ZOOM_IN:
-            ChangeZoom(1);
+            if (GetFocus() == g_outEdit)
+                TermZoom(g_outEdit, 1);
+            else
+                ChangeZoom(1);
             return 0;
         case ID_EDIT_WORD_WRAP: {
             Doc *wrapDoc = ActiveDoc();
@@ -4954,8 +6894,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == 1) {
             Doc *active = ActiveDoc();
             SyncActiveDocChange(g_active);
+            if (g_findVisible && g_findStale) {
+                g_findStale = FALSE;
+                FindRefresh(FALSE);
+            }
             UpdateStatus();
-            if (active && active->historyDirty && !active->restoring &&
+            if (active && !active->largeMode && active->historyDirty &&
+                !active->restoring &&
                 GetTickCount() - active->lastEditTick > 500) {
                 if (HistSnapshotEditor(active)) {
                     active->historyDirty = FALSE;
@@ -4988,6 +6933,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == 2) {
             if (RunnerIsRunning(&g_runner)) {
                 RunnerPump(&g_runner, g_outEdit);
+                if (!RunnerIsRunning(&g_runner)) {
+                    g_shellMode = FALSE;
+                    KillTimer(hwnd, 2);
+                }
             } else if (g_wasRunning) {
                 g_shellMode = FALSE;
                 KillTimer(hwnd, 2);
@@ -5048,7 +6997,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static HACCEL BuildAccelerators(void)
 {
-    ACCEL a[13];
+    ACCEL a[17];
     ZeroMemory(a, sizeof(a));
     a[0].fVirt = FCONTROL | FVIRTKEY; a[0].key = 'N'; a[0].cmd = ID_FILE_NEW;
     a[1].fVirt = FCONTROL | FVIRTKEY; a[1].key = 'O'; a[1].cmd = ID_FILE_OPEN;
@@ -5065,7 +7014,14 @@ static HACCEL BuildAccelerators(void)
     a[11].cmd = ID_EDIT_ZOOM_OUT;
     a[12].fVirt = FCONTROL | FVIRTKEY; a[12].key = VK_OEM_PLUS;
     a[12].cmd = ID_EDIT_ZOOM_IN;
-    return CreateAcceleratorTableA(a, 13);
+    a[13].fVirt = FCONTROL | FVIRTKEY; a[13].key = 'F';
+    a[13].cmd = ID_EDIT_FIND;
+    a[14].fVirt = FCONTROL | FVIRTKEY; a[14].key = 'H';
+    a[14].cmd = ID_EDIT_FIND;
+    a[15].fVirt = FVIRTKEY; a[15].key = VK_F3; a[15].cmd = ID_FIND_NEXT;
+    a[16].fVirt = FSHIFT | FVIRTKEY; a[16].key = VK_F3;
+    a[16].cmd = ID_FIND_PREV;
+    return CreateAcceleratorTableA(a, 17);
 }
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
@@ -5104,6 +7060,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     wc.hbrBackground = g_appBrush;
     wc.lpszClassName = "JDEditMainWindow";
     RegisterClassA(&wc);
+    TermRegister(hInst);
 
     x = IniInt("Window", "X", CW_USEDEFAULT);
     y = IniInt("Window", "Y", CW_USEDEFAULT);
@@ -5149,41 +7106,40 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     if (g_docCount == 0)
         NewDoc(NULL);
 
-    while (GetMessageA(&msg, NULL, 0, 0) > 0) {
-        /*
-         * The main window uses IsDialogMessage for keyboard navigation.
-         * Handle terminal editing keys before that pre-processing so physical
-         * Backspace/Enter cannot be swallowed before the output subclass.
-         */
-        if (msg.hwnd == g_outEdit && msg.message == WM_KEYDOWN &&
-            (msg.wParam == VK_BACK || msg.wParam == VK_RETURN)) {
-            if (msg.wParam == VK_BACK)
-                TerminalBackspace();
-            else
-                TerminalSendLine();
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        /* The terminal control owns its keyboard input: bypass the main
+           accelerators and dialog navigation so Ctrl+C/V/A, arrows, Tab,
+           Enter and Esc reach the pseudo console instead of the editor. */
+        if (msg.hwnd == g_outEdit) {
+            BOOL allowFunctionKey = (msg.message == WM_KEYDOWN &&
+                                     (msg.wParam == VK_F5 ||
+                                      msg.wParam == VK_F6));
+            if (!allowFunctionKey &&
+                (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP ||
+                 msg.message == WM_CHAR ||
+                 msg.message == WM_SYSKEYDOWN || msg.message == WM_SYSKEYUP ||
+                 msg.message == WM_SYSCHAR)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                continue;
+            }
+        }
+
+        /* Document editors insert a real tab character on Tab instead of
+           letting dialog navigation consume the key. Ctrl/Alt combinations
+           are left alone for accelerators and system shortcuts. */
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB &&
+            FindEdit(msg.hwnd) >= 0 &&
+            !(GetKeyState(VK_CONTROL) & 0x8000) &&
+            !(GetKeyState(VK_MENU) & 0x8000)) {
+            SendMessageW(msg.hwnd, EM_REPLACESEL, TRUE, (LPARAM)L"\t");
             continue;
         }
 
-        if (g_accel && TranslateAcceleratorA(hwnd, g_accel, &msg)) continue;
-        if (IsDialogMessageA(hwnd, &msg)) continue;
+        if (g_accel && TranslateAcceleratorW(hwnd, g_accel, &msg)) continue;
+        if (IsDialogMessageW(hwnd, &msg)) continue;
         TranslateMessage(&msg);
-
-        if (msg.hwnd == g_outEdit && msg.message == WM_CHAR) {
-            if (msg.wParam == '\r') {
-                TerminalSendLine();
-                continue;
-            }
-            if (msg.wParam == '\b') {
-                TerminalBackspace();
-                continue;
-            }
-            if (msg.wParam >= 32 && msg.wParam < 127) {
-                TerminalChar((char)msg.wParam);
-                continue;
-            }
-        }
-
-        DispatchMessageA(&msg);
+        DispatchMessageW(&msg);
     }
     return (int)msg.wParam;
 }
