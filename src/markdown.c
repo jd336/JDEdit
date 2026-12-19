@@ -513,8 +513,11 @@ void MDPreviewRender(HWND preview, const char *text, BOOL dark)
     es.cookie = (DWORD_PTR)&state;
     es.callback = RtfStreamCallback;
 
+    /* Replace the whole preview every time so edits on the left stay in sync. */
+    SetWindowTextA(preview, "");
     SendMessageA(preview, EM_STREAMIN, SF_RTF, (LPARAM)&es);
-    SendMessageA(preview, WM_VSCROLL, 0, 0);
+    SendMessageA(preview, EM_SETSEL, 0, 0);
+    SendMessageA(preview, WM_VSCROLL, SB_TOP, 0);
 
     free(rtf);
 }

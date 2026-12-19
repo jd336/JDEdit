@@ -99,62 +99,6 @@ static char *ReadFileToMemory(const char *path, DWORD *outSize)
     return buffer;
 }
 
-static char *ConvertUtf8ToAnsi(const char *utf8, DWORD size)
-{
-    int wideLen;
-    int ansiLen;
-    wchar_t *wide;
-    char *ansi;
-
-    if (size == 0) {
-        ansi = (char *)malloc(1);
-        if (ansi != NULL) {
-            ansi[0] = '\0';
-        }
-        return ansi;
-    }
-
-    wideLen = MultiByteToWideChar(CP_UTF8, 0, utf8, (int)size, NULL, 0);
-    if (wideLen <= 0) {
-        return NULL;
-    }
-
-    wide = (wchar_t *)malloc(((size_t)wideLen + 1) * sizeof(wchar_t));
-    if (wide == NULL) {
-        return NULL;
-    }
-
-    if (MultiByteToWideChar(CP_UTF8, 0, utf8, (int)size,
-                            wide, wideLen) <= 0) {
-        free(wide);
-        return NULL;
-    }
-    wide[wideLen] = L'\0';
-
-    ansiLen = WideCharToMultiByte(CP_ACP, 0, wide, wideLen,
-                                  NULL, 0, NULL, NULL);
-    if (ansiLen <= 0) {
-        free(wide);
-        return NULL;
-    }
-
-    ansi = (char *)malloc((size_t)ansiLen + 1);
-    if (ansi == NULL) {
-        free(wide);
-        return NULL;
-    }
-
-    if (WideCharToMultiByte(CP_ACP, 0, wide, wideLen,
-                            ansi, ansiLen, NULL, NULL) <= 0) {
-        free(ansi);
-        free(wide);
-        return NULL;
-    }
-    ansi[ansiLen] = '\0';
-    free(wide);
-    return ansi;
-}
-
 static char *Trim(char *s)
 {
     char *end;
@@ -276,7 +220,6 @@ static BOOL LoadLanguageFile(const char *path, const char *languageName,
 {
     DWORD size = 0;
     char *raw;
-    char *ansi;
 
     if (!FileExists(path)) {
         return FALSE;
@@ -287,20 +230,12 @@ static BOOL LoadLanguageFile(const char *path, const char *languageName,
         return FALSE;
     }
 
-    ansi = ConvertUtf8ToAnsi(raw, size);
-    if (ansi == NULL) {
-        ansi = raw;
-        raw = NULL;
-    }
-
+    /* UI text is UTF-8 internally (and the process manifest uses the UTF-8
+       active code page), so language files are parsed without transcoding. */
     if (reset) {
         g_count = 0;
     }
-    ParseLanguageText(ansi);
-
-    if (ansi != raw) {
-        free(ansi);
-    }
+    ParseLanguageText(raw);
     free(raw);
 
     if (languageName != NULL && languageName[0] != '\0') {

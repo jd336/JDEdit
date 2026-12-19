@@ -4,12 +4,16 @@
 #include <string.h>
 #include <wchar.h>
 
-#ifndef CP_ACP
-#define CP_ACP 0U
-#endif
-
 #ifndef CP_UTF8
 #define CP_UTF8 65001U
+#endif
+
+#ifndef LOCALE_SYSTEM_DEFAULT
+#define LOCALE_SYSTEM_DEFAULT 0x0800U
+#endif
+
+#ifndef LOCALE_IDEFAULTANSICODEPAGE
+#define LOCALE_IDEFAULTANSICODEPAGE 0x00001004U
 #endif
 
 WINBASEAPI int WINAPI MultiByteToWideChar(UINT CodePage, DWORD dwFlags,
@@ -20,6 +24,26 @@ WINBASEAPI int WINAPI WideCharToMultiByte(UINT CodePage, DWORD dwFlags,
                                           LPSTR lpMultiByteStr, int cbMultiByte,
                                           LPCSTR lpDefaultChar,
                                           LPBOOL lpUsedDefaultChar);
+WINBASEAPI int WINAPI GetLocaleInfoA(LCID Locale, DWORD LCType,
+                                     LPSTR lpLCData, int cchData);
+
+/* JDEdit keeps text as UTF-8 internally (the process manifest declares the
+   UTF-8 active code page). The "ANSI" file encoding therefore maps to the
+   operating system's legacy ANSI code page, e.g. CP936/GBK on Chinese Windows. */
+static UINT SystemAnsiCodePage(void)
+{
+    char buf[16];
+    int cp;
+
+    if (GetLocaleInfoA(LOCALE_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE,
+                       buf, (int)sizeof(buf)) > 0) {
+        cp = atoi(buf);
+        if (cp > 0) {
+            return (UINT)cp;
+        }
+    }
+    return 936U;
+}
 
 static char *DupBytes(const unsigned char *data, DWORD size)
 {
@@ -100,18 +124,76 @@ BOOL JWriteFileBytes(const char *path, const unsigned char *data, DWORD size)
     return TRUE;
 }
 
+static BOOL IsValidUtf8(const unsigned char *data, DWORD size)
+{
+    DWORD i = 0;
+
+    while (i < size) {
+        unsigned char b = data[i];
+        if (b < 0x80) {
+            ++i;
+        } else if (b >= 0xC2 && b <= 0xDF) {
+            if (i + 1 >= size) return FALSE;
+            if (data[i + 1] < 0x80 || data[i + 1] > 0xBF) return FALSE;
+            i += 2;
+        } else if (b >= 0xE0 && b <= 0xEF) {
+            unsigned char b1, b2;
+            if (i + 2 >= size) return FALSE;
+            b1 = data[i + 1];
+            b2 = data[i + 2];
+            if (b == 0xE0) {
+                if (b1 < 0xA0 || b1 > 0xBF) return FALSE;
+            } else if (b == 0xED) {
+                if (b1 < 0x80 || b1 > 0x9F) return FALSE;
+            } else {
+                if (b1 < 0x80 || b1 > 0xBF) return FALSE;
+            }
+            if (b2 < 0x80 || b2 > 0xBF) return FALSE;
+            i += 3;
+        } else if (b >= 0xF0 && b <= 0xF4) {
+            unsigned char b1, b2, b3;
+            if (i + 3 >= size) return FALSE;
+            b1 = data[i + 1];
+            b2 = data[i + 2];
+            b3 = data[i + 3];
+            if (b == 0xF0) {
+                if (b1 < 0x90 || b1 > 0xBF) return FALSE;
+            } else if (b == 0xF4) {
+                if (b1 < 0x80 || b1 > 0x8F) return FALSE;
+            } else {
+                if (b1 < 0x80 || b1 > 0xBF) return FALSE;
+            }
+            if (b2 < 0x80 || b2 > 0xBF) return FALSE;
+            if (b3 < 0x80 || b3 > 0xBF) return FALSE;
+            i += 4;
+        } else {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 int JDetectEncoding(const unsigned char *data, DWORD size)
 {
+    if (data == NULL) {
+        return JENC_UTF8;
+    }
     if (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
         return JENC_UTF8_BOM;
     }
     if (size >= 2 && data[0] == 0xFF && data[1] == 0xFE) {
         return JENC_UTF16LE;
     }
+    /* A file without a BOM is UTF-8 only when every multibyte sequence is
+       valid UTF-8. Local ANSI text (e.g. GBK/CP936 Chinese) fails this check
+       and stays in the system ANSI buffer unchanged. */
+    if (!IsValidUtf8(data, size)) {
+        return JENC_ANSI;
+    }
     return JENC_UTF8;
 }
 
-static char *WideToAnsi(const wchar_t *wide, int wideLen)
+static char *WideToUtf8(const wchar_t *wide, int wideLen)
 {
     int len;
     char *out;
@@ -120,7 +202,7 @@ static char *WideToAnsi(const wchar_t *wide, int wideLen)
         wideLen = (int)wcslen(wide);
     }
 
-    len = WideCharToMultiByte(CP_ACP, 0, wide, wideLen, NULL, 0, NULL, NULL);
+    len = WideCharToMultiByte(CP_UTF8, 0, wide, wideLen, NULL, 0, NULL, NULL);
     if (len <= 0) {
         return DupBytes(NULL, 0);
     }
@@ -130,7 +212,7 @@ static char *WideToAnsi(const wchar_t *wide, int wideLen)
         return NULL;
     }
 
-    if (WideCharToMultiByte(CP_ACP, 0, wide, wideLen,
+    if (WideCharToMultiByte(CP_UTF8, 0, wide, wideLen,
                             out, len, NULL, NULL) <= 0) {
         free(out);
         return DupBytes(NULL, 0);
@@ -165,7 +247,7 @@ char *JDecodeToAnsi(const unsigned char *data, DWORD size, int encoding)
         memcpy(wide, p + offset, (size_t)wideLen * 2);
         wide[wideLen] = L'\0';
         {
-            char *result = WideToAnsi(wide, wideLen);
+            char *result = WideToUtf8(wide, wideLen);
             free(wide);
             return result;
         }
@@ -173,27 +255,28 @@ char *JDecodeToAnsi(const unsigned char *data, DWORD size, int encoding)
 
     if (encoding == JENC_UTF8 || encoding == JENC_UTF8_BOM) {
         int offset = (encoding == JENC_UTF8_BOM && size >= 3) ? 3 : 0;
-        const char *utf8 = (const char *)data + offset;
-        int utf8Len = (int)(size - offset);
+        return DupBytes(data + offset, size - offset);
+    }
 
-        wideLen = MultiByteToWideChar(CP_UTF8, 0, utf8, utf8Len, NULL, 0);
+    if (encoding == JENC_ANSI) {
+        UINT cp = SystemAnsiCodePage();
+        wideLen = MultiByteToWideChar(cp, 0, (const char *)data, (int)size,
+                                      NULL, 0);
         if (wideLen <= 0) {
-            return DupBytes(data + offset, size - offset);
+            return DupBytes(data, size);
         }
-
         wide = (wchar_t *)malloc(((size_t)wideLen + 1) * sizeof(wchar_t));
         if (wide == NULL) {
-            return DupBytes(data + offset, size - offset);
+            return DupBytes(data, size);
         }
-
-        if (MultiByteToWideChar(CP_UTF8, 0, utf8, utf8Len,
+        if (MultiByteToWideChar(cp, 0, (const char *)data, (int)size,
                                 wide, wideLen) <= 0) {
             free(wide);
-            return DupBytes(data + offset, size - offset);
+            return DupBytes(data, size);
         }
         wide[wideLen] = L'\0';
         {
-            char *result = WideToAnsi(wide, wideLen);
+            char *result = WideToUtf8(wide, wideLen);
             free(wide);
             return result;
         }
@@ -312,6 +395,7 @@ unsigned char *JEncodeFromAnsi(const char *text, int encoding,
                                int eol, DWORD *outSize)
 {
     char *eolText;
+    int textLen;
     int wideLen = 0;
     wchar_t *wide = NULL;
     int payloadLen = 0;
@@ -331,56 +415,61 @@ unsigned char *JEncodeFromAnsi(const char *text, int encoding,
     if (eolText == NULL) {
         return NULL;
     }
+    textLen = (int)strlen(eolText);
 
     if (encoding == JENC_ANSI) {
-        payloadLen = (int)strlen(eolText);
-        payload = (unsigned char *)eolText;
-        eolText = NULL;
+        UINT cp = SystemAnsiCodePage();
+        wideLen = MultiByteToWideChar(CP_UTF8, 0, eolText, textLen, NULL, 0);
+        if (wideLen > 0) {
+            wide = (wchar_t *)malloc((size_t)wideLen * sizeof(wchar_t));
+            if (wide != NULL &&
+                MultiByteToWideChar(CP_UTF8, 0, eolText, textLen,
+                                    wide, wideLen) > 0) {
+                payloadLen = WideCharToMultiByte(cp, 0, wide, wideLen,
+                                                 NULL, 0, NULL, NULL);
+                if (payloadLen > 0) {
+                    payload = (unsigned char *)malloc((size_t)payloadLen);
+                    if (payload == NULL ||
+                        WideCharToMultiByte(cp, 0, wide, wideLen,
+                                            (char *)payload, payloadLen,
+                                            NULL, NULL) <= 0) {
+                        free(payload);
+                        payload = NULL;
+                        payloadLen = 0;
+                    }
+                } else {
+                    payloadLen = 0;
+                }
+            }
+            free(wide);
+        }
     } else if (encoding == JENC_UTF16LE) {
-        wideLen = MultiByteToWideChar(CP_ACP, 0, eolText, -1, NULL, 0);
-        if (wideLen <= 0) {
-            free(eolText);
-            return NULL;
+        wideLen = MultiByteToWideChar(CP_UTF8, 0, eolText, textLen, NULL, 0);
+        if (wideLen > 0) {
+            wide = (wchar_t *)malloc((size_t)wideLen * sizeof(wchar_t));
+            if (wide != NULL &&
+                MultiByteToWideChar(CP_UTF8, 0, eolText, textLen,
+                                    wide, wideLen) > 0) {
+                payload = (unsigned char *)wide;
+                payloadLen = wideLen * (int)sizeof(wchar_t);
+                wide = NULL;
+            }
+            free(wide);
         }
-        wide = (wchar_t *)malloc((size_t)wideLen * sizeof(wchar_t));
-        if (wide == NULL) {
-            free(eolText);
-            return NULL;
-        }
-        MultiByteToWideChar(CP_ACP, 0, eolText, -1, wide, wideLen);
-        free(eolText);
-        payloadLen = (wideLen - 1) * 2;
-        payload = (unsigned char *)wide;
     } else {
-        wideLen = MultiByteToWideChar(CP_ACP, 0, eolText, -1, NULL, 0);
-        if (wideLen <= 0) {
-            free(eolText);
-            return NULL;
-        }
-        wide = (wchar_t *)malloc((size_t)wideLen * sizeof(wchar_t));
-        if (wide == NULL) {
-            free(eolText);
-            return NULL;
-        }
-        MultiByteToWideChar(CP_ACP, 0, eolText, -1, wide, wideLen);
-        free(eolText);
-
-        payloadLen = WideCharToMultiByte(CP_UTF8, 0, wide, wideLen - 1,
-                                          NULL, 0, NULL, NULL);
-        if (payloadLen < 0) {
-            free(wide);
-            return NULL;
-        }
+        payloadLen = textLen;
         payload = (unsigned char *)malloc((size_t)(payloadLen > 0 ? payloadLen : 1));
+        if (payload != NULL && payloadLen > 0) {
+            memcpy(payload, eolText, (size_t)payloadLen);
+        }
         if (payload == NULL) {
-            free(wide);
-            return NULL;
+            payloadLen = 0;
         }
-        if (payloadLen > 0) {
-            WideCharToMultiByte(CP_UTF8, 0, wide, wideLen - 1,
-                                (char *)payload, payloadLen, NULL, NULL);
-        }
-        free(wide);
+    }
+    free(eolText);
+
+    if (payload == NULL && payloadLen > 0) {
+        return NULL;
     }
 
     if (encoding == JENC_UTF8_BOM) {
@@ -392,11 +481,7 @@ unsigned char *JEncodeFromAnsi(const char *text, int encoding,
     total = bomSize + (DWORD)payloadLen;
     result = (unsigned char *)malloc(total == 0 ? 1 : total);
     if (result == NULL) {
-        if (payload != (unsigned char *)eolText) {
-            free(payload);
-        } else {
-            free(eolText);
-        }
+        free(payload);
         return NULL;
     }
 
@@ -412,12 +497,7 @@ unsigned char *JEncodeFromAnsi(const char *text, int encoding,
     if (payloadLen > 0) {
         memcpy(result + bomSize, payload, (size_t)payloadLen);
     }
-
-    if (encoding == JENC_ANSI) {
-        free(eolText);
-    } else {
-        free(payload);
-    }
+    free(payload);
 
     if (outSize != NULL) {
         *outSize = total;

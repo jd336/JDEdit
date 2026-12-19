@@ -157,6 +157,17 @@ $usePrebuiltIcons = $true
 foreach ($item in $prebuiltIcons) {
     if (-not (Test-Path $item.Path)) { $usePrebuiltIcons = $false }
 }
+if (-not $usePrebuiltIcons) {
+    $makeIcons = Join-Path $PSScriptRoot "make-icons.ps1"
+    $sourceIcon = Join-Path $root "assets\jdeedit-source.png"
+    if ((Test-Path $makeIcons) -and (Test-Path $sourceIcon)) {
+        & $makeIcons
+        $usePrebuiltIcons = $true
+        foreach ($item in $prebuiltIcons) {
+            if (-not (Test-Path $item.Path)) { $usePrebuiltIcons = $false }
+        }
+    }
+}
 
 $sizes = @()
 $images = @()

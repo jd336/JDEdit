@@ -2,6 +2,19 @@
 
 #include <string.h>
 
+#ifndef CP_UTF8
+#define CP_UTF8 65001U
+#endif
+#ifndef CP_ACP
+#define CP_ACP 0U
+#endif
+WINBASEAPI int WINAPI MultiByteToWideChar(UINT CodePage, DWORD dwFlags,
+    LPCCH lpMultiByteStr, int cbMultiByte, LPWSTR lpWideCharStr,
+    int cchWideChar);
+WINBASEAPI int WINAPI WideCharToMultiByte(UINT CodePage, DWORD dwFlags,
+    LPCWCH lpWideCharStr, int cchWideChar, LPSTR lpMultiByteStr,
+    int cbMultiByte, LPCCH lpDefaultChar, LPBOOL lpUsedDefaultChar);
+
 #ifndef MIIM_FTYPE
 #define MIIM_FTYPE 0x0100
 #endif
@@ -44,7 +57,8 @@ typedef struct {
 #endif
 
 #define MENU_MAX_ITEMS 1024
-#define MENU_TEXT_LEN 256
+#define MENU_TEXT_LEN 1024
+#define MENU_TEXT_WIDE 256
 
 typedef struct {
     char text[MENU_TEXT_LEN];
@@ -58,6 +72,24 @@ static int g_count = 0;
 static BOOL g_dark = FALSE;
 static HFONT g_font = NULL;
 static HBRUSH g_bgBrush = NULL;
+
+/* GDI ANSI text APIs do not reliably honour a UTF-8 active code page, so
+   menu text (stored as UTF-8) is widened explicitly before measuring/drawing. */
+static int MenuTextToWide(const char *src, int byteLen, wchar_t *dst, int cch)
+{
+    int n;
+    if (!dst || cch <= 0) return 0;
+    dst[0] = 0;
+    if (!src) return 0;
+    if (byteLen < 0) byteLen = (int)strlen(src);
+    if (byteLen == 0) return 0;
+    n = MultiByteToWideChar(CP_UTF8, 0, src, byteLen, dst, cch - 1);
+    if (n <= 0)
+        n = MultiByteToWideChar(CP_ACP, 0, src, byteLen, dst, cch - 1);
+    if (n < 0) n = 0;
+    dst[n] = 0;
+    return n;
+}
 
 static int AddItem(const char *text, BOOL separator, BOOL checked,
                    BOOL topLevel)
@@ -114,34 +146,48 @@ static void SkinMenuRecursive(HMENU menu, BOOL topLevel)
     count = GetMenuItemCount(menu);
 
     for (i = 0; i < count; ++i) {
-        MENUITEMINFOA info;
+        MENUITEMINFOW winfo;
+        wchar_t wtext[MENU_TEXT_WIDE];
         char text[MENU_TEXT_LEN];
         HMENU submenu = NULL;
         int id;
         BOOL separator, checked;
+        int utf8Len = 0;
 
-        ZeroMemory(&info, sizeof(info));
-        info.cbSize = sizeof(info);
-        info.fMask = MIIM_STRING | MIIM_SUBMENU | MIIM_STATE | MIIM_FTYPE;
-        info.dwTypeData = text;
-        info.cch = MENU_TEXT_LEN - 1;
+        ZeroMemory(&winfo, sizeof(winfo));
+        winfo.cbSize = sizeof(winfo);
+        winfo.fMask = MIIM_STRING | MIIM_SUBMENU | MIIM_STATE | MIIM_FTYPE;
+        winfo.dwTypeData = wtext;
+        winfo.cch = MENU_TEXT_WIDE - 1;
+        wtext[0] = L'\0';
         text[0] = '\0';
 
-        if (!GetMenuItemInfoA(menu, i, TRUE, &info))
+        if (!GetMenuItemInfoW(menu, i, TRUE, &winfo))
             continue;
 
-        submenu = info.hSubMenu;
-        separator = (info.fType & MFT_SEPARATOR) != 0;
-        checked = (info.fState & MFS_CHECKED) != 0;
+        /* Retrieve with the Unicode API: the ANSI variant can truncate
+           UTF-8 menu text when the active code page is UTF-8. */
+        if (winfo.cch > 0) {
+            utf8Len = WideCharToMultiByte(CP_UTF8, 0, wtext, (int)winfo.cch,
+                                          text, MENU_TEXT_LEN - 1,
+                                          NULL, NULL);
+            if (utf8Len < 0) utf8Len = 0;
+            if (utf8Len >= MENU_TEXT_LEN) utf8Len = MENU_TEXT_LEN - 1;
+            text[utf8Len] = '\0';
+        }
+
+        submenu = winfo.hSubMenu;
+        separator = (winfo.fType & MFT_SEPARATOR) != 0;
+        checked = (winfo.fState & MFS_CHECKED) != 0;
         id = AddItem(text, separator, checked, topLevel);
         if (id < 0) continue;
 
-        ZeroMemory(&info, sizeof(info));
-        info.cbSize = sizeof(info);
-        info.fMask = MIIM_FTYPE | MIIM_DATA;
-        info.fType = MFT_OWNERDRAW | (separator ? MFT_SEPARATOR : 0);
-        info.dwItemData = (ULONG_PTR)id;
-        SetMenuItemInfoA(menu, i, TRUE, &info);
+        ZeroMemory(&winfo, sizeof(winfo));
+        winfo.cbSize = sizeof(winfo);
+        winfo.fMask = MIIM_FTYPE | MIIM_DATA;
+        winfo.fType = MFT_OWNERDRAW | (separator ? MFT_SEPARATOR : 0);
+        winfo.dwItemData = (ULONG_PTR)id;
+        SetMenuItemInfoW(menu, i, TRUE, &winfo);
 
         if (submenu)
             SkinMenuRecursive(submenu, FALSE);
@@ -188,17 +234,20 @@ BOOL MenuSkinMeasure(MEASUREITEMSTRUCT *mis)
 
     tab = strchr(item->text, '\t');
     if (tab) {
-        char left[MENU_TEXT_LEN];
+        wchar_t wide[MENU_TEXT_WIDE];
         int n = (int)(tab - item->text);
+        int wn;
         if (n >= MENU_TEXT_LEN) n = MENU_TEXT_LEN - 1;
-        memcpy(left, item->text, n);
-        left[n] = '\0';
-        GetTextExtentPoint32A(dc, left, n, &size);
+        wn = MenuTextToWide(item->text, n, wide, MENU_TEXT_WIDE);
+        GetTextExtentPoint32W(dc, wide, wn, &size);
         leftWidth = size.cx;
-        GetTextExtentPoint32A(dc, tab + 1, (int)strlen(tab + 1), &size);
+        wn = MenuTextToWide(tab + 1, -1, wide, MENU_TEXT_WIDE);
+        GetTextExtentPoint32W(dc, wide, wn, &size);
         rightWidth = size.cx;
     } else {
-        GetTextExtentPoint32A(dc, item->text, (int)strlen(item->text), &size);
+        wchar_t wide[MENU_TEXT_WIDE];
+        int wn = MenuTextToWide(item->text, -1, wide, MENU_TEXT_WIDE);
+        GetTextExtentPoint32W(dc, wide, wn, &size);
         leftWidth = size.cx;
     }
 
@@ -272,33 +321,37 @@ BOOL MenuSkinDraw(const DRAWITEMSTRUCT *dis)
     {
         const char *tab = strchr(item->text, '\t');
         RECT textRect = rc;
+        wchar_t wide[MENU_TEXT_WIDE];
+        int wn;
         textRect.top += 1;
         textRect.bottom -= 1;
 
         if (item->topLevel) {
             textRect.left += 6;
             textRect.right -= 6;
-            DrawTextA(dis->hDC, item->text,
-                      tab ? (int)(tab - item->text) : -1,
-                      &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            wn = MenuTextToWide(item->text,
+                                tab ? (int)(tab - item->text) : -1,
+                                wide, MENU_TEXT_WIDE);
+            DrawTextW(dis->hDC, wide, wn, &textRect,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else {
             textRect.left += 34;
             textRect.right -= 16;
             if (tab) {
-                char left[MENU_TEXT_LEN];
                 int n = (int)(tab - item->text);
                 if (n >= MENU_TEXT_LEN) n = MENU_TEXT_LEN - 1;
-                memcpy(left, item->text, n);
-                left[n] = '\0';
-                DrawTextA(dis->hDC, left, n, &textRect,
+                wn = MenuTextToWide(item->text, n, wide, MENU_TEXT_WIDE);
+                DrawTextW(dis->hDC, wide, wn, &textRect,
                           DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                 SetTextColor(dis->hDC,
                              g_dark ? RGB(160, 160, 160) : RGB(110, 110, 110));
-                DrawTextA(dis->hDC, tab + 1, -1, &textRect,
+                wn = MenuTextToWide(tab + 1, -1, wide, MENU_TEXT_WIDE);
+                DrawTextW(dis->hDC, wide, wn, &textRect,
                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             } else {
-                DrawTextA(dis->hDC, item->text, -1, &textRect,
+                wn = MenuTextToWide(item->text, -1, wide, MENU_TEXT_WIDE);
+                DrawTextW(dis->hDC, wide, wn, &textRect,
                           DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
         }

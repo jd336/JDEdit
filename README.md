@@ -36,6 +36,8 @@ syntax\
 - Word wrap is enabled by default for prose and general text files; source-code and engineering files keep horizontal scrolling for predictable navigation.
 - Status bar showing cursor position, character count, file type, encoding, line ending, and save state.
 - Command-line file opening and standard open, save, and save-as workflows.
+- Drag-and-drop opening for non-binary files, with a safe rejection prompt for binary or unknown files.
+- Recent-files submenu showing the last 10 opened paths for one-click reopening.
 
 ### Markdown and syntax highlighting
 
@@ -61,11 +63,13 @@ syntax\
 - Separate run and compile configuration pages and argument profiles.
 - Workflows for Java, C/C++, Python, Go, Rust, Node.js, npm, TypeScript, Maven, Git, clang-format, Black, gofmt, and rustfmt.
 - Lightweight Git actions for common clone, status, pull/update, and checkout operations.
+- Git clone destination picker with directory creation support and automatic terminal directory sync.
 
 ### Interface
 
 - Light and dark themes for menus, tabs, panels, scrollbars, dialogs, and Markdown preview.
-- Grouped language menu based on installed language files.
+- Grouped language menu based on installed language files, with 52 locale resource files in `lang/`.
+- Optional Windows Explorer context-menu integration from the Help menu for known non-binary text and code files.
 - Compact native menus and persistent settings in `JDEdit.ini`.
 - Embedded application icon and Windows manifest in release executables.
 
