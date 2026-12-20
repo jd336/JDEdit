@@ -347,6 +347,7 @@ static BOOL g_findStale = FALSE;
 #define ID_EDIT_FIND 2210
 #define ID_FIND_NEXT 2211
 #define ID_FIND_PREV 2212
+#define ID_EDIT_FONT 2213
 #ifndef EM_SETTARGETDEVICE
 #define EM_SETTARGETDEVICE (WM_USER + 72)
 #endif
@@ -390,6 +391,9 @@ static BOOL g_findStale = FALSE;
 #define IDC_ARGS_EDIT 6200
 #define IDC_BTN_OK 6201
 #define IDC_BTN_CANCEL 6202
+#define IDC_FONT_FAMILY 6310
+#define IDC_FONT_SIZE 6311
+#define IDC_FONT_PREVIEW 6312
 #define IDC_COMPILE_ARGS_EDIT 6203
 #define IDC_TOOL_TABS 6204
 #define IDC_ENV_HINT 6205
@@ -475,6 +479,8 @@ typedef struct {
     BOOL largeMode;
     LONG largeTextLen;
     BOOL largeLenDirty;
+    LONG textLenCache;
+    BOOL textLenDirty;
     BOOL wrapApplied;
     BOOL historyDirty;
     DWORD lastEditTick;
@@ -490,6 +496,10 @@ typedef struct {
 
 static HINSTANCE g_hInst;
 static HWND g_hMain, g_hTab, g_hPreview;
+/* Last normal (restored) window bounds. Maximized/minimized geometry must
+   never overwrite these values when the window is closed or maximized. */
+static RECT g_normalWindowRect;
+static BOOL g_normalWindowRectValid;
 static HWND g_status[4];
 static HWND g_outEdit, g_outTitle;
 static HWND g_btnStop, g_btnClearOut, g_btnCloseOut;
@@ -502,6 +512,7 @@ static BOOL g_darkMode;
 static BOOL g_shellMode;
 static char g_lastWorkDir[MAX_PATH];
 static WNDPROC g_oldTabProc;
+static WNDPROC g_editOldProc[MAX_DOCS];
 static HBRUSH g_appBrush;
 static HFONT g_monoFont, g_uiFont;
 static HACCEL g_accel;
@@ -516,6 +527,7 @@ static Doc g_docs[MAX_DOCS];
 static int g_docCount, g_active = -1;
 static BOOL g_appClosing;
 static int g_fontSize = 15;
+static WCHAR g_fontFace[LF_FACESIZE] = L"Courier New";
 static int g_defaultEncoding = JENC_UTF8;
 static BOOL g_wordWrap = TRUE;
 static BOOL g_outputVisible = FALSE;
@@ -1133,6 +1145,21 @@ static void LoadTools(void)
     if (g_fontSize < 9 || g_fontSize > 48) {
         g_fontSize = 0; /* resolved in WM_CREATE from the menu bar font */
     }
+    {
+        char face[128];
+        WCHAR *wide;
+        face[0] = '\0';
+        IniStr("Editor", "FontFace", "", face, sizeof(face));
+        if (face[0]) {
+            wide = Utf8ToWideAlloc(face, -1);
+            if (wide) {
+                if (wide[0]) lstrcpynW(g_fontFace, wide, LF_FACESIZE);
+                free(wide);
+            }
+        }
+        if (!g_fontFace[0])
+            lstrcpynW(g_fontFace, L"Courier New", LF_FACESIZE);
+    }
     g_defaultEncoding = IniInt("Editor", "DefaultEncoding", JENC_UTF8);
     g_wordWrap = IniInt("Editor", "WordWrap", 1) != 0;
     g_darkMode = IniInt("View", "DarkMode", 0) != 0;
@@ -1160,6 +1187,49 @@ static void ApplyEditorHighlight(HWND edit, const char *path, BOOL dark)
     g_suppressEditorChange = TRUE;
     Highlight_Apply(edit, path, dark);
     g_suppressEditorChange = FALSE;
+}
+
+static void ApplyEditorHighlightView(HWND edit, const char *path, BOOL dark)
+{
+    if (!edit) return;
+    g_suppressEditorChange = TRUE;
+    Highlight_Viewport(edit, path, dark);
+    g_suppressEditorChange = FALSE;
+}
+
+static void ScheduleViewportHighlight(void)
+{
+    if (g_hMain) SetTimer(g_hMain, 5, 35, NULL);
+}
+
+static void ScheduleEditHighlight(void)
+{
+    if (g_hMain) SetTimer(g_hMain, 4, 120, NULL);
+}
+
+static LRESULT CALLBACK EditorSubclassProc(HWND hwnd, UINT msg,
+                                           WPARAM wp, LPARAM lp)
+{
+    int idx = FindEdit(hwnd);
+    WNDPROC old = (idx >= 0) ? g_editOldProc[idx] : NULL;
+    LRESULT result;
+
+    if (!old) return DefWindowProcW(hwnd, msg, wp, lp);
+    result = CallWindowProcW(old, hwnd, msg, wp, lp);
+
+    if (idx >= 0 && idx == g_active) {
+        BOOL scrolled = FALSE;
+        if (msg == WM_VSCROLL || msg == WM_HSCROLL ||
+            msg == WM_MOUSEWHEEL || msg == WM_SIZE) {
+            scrolled = TRUE;
+        } else if (msg == WM_KEYDOWN &&
+                   (wp == VK_UP || wp == VK_DOWN || wp == VK_PRIOR ||
+                    wp == VK_NEXT || wp == VK_HOME || wp == VK_END)) {
+            scrolled = TRUE;
+        }
+        if (scrolled) ScheduleViewportHighlight();
+    }
+    return result;
 }
 
 static void HistFreeMemory(Doc *d)
@@ -1539,6 +1609,7 @@ static void HistRestoreHash(Doc *d, const char *hash)
 
     d->restoring = TRUE;
     EditorSetTextUtf8(d->edit, normalized ? normalized : "");
+    d->textLenDirty = TRUE;
     SendMessageW(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
     d->restoring = FALSE;
     ApplyEditorHighlight(d->edit, d->path, g_darkMode);
@@ -2098,7 +2169,8 @@ static void ShowDoc(int idx)
         ApplyControlScrollTheme(g_docs[idx].edit);
         ApplyEditorWrapState(g_docs[idx].edit, DocWrapEnabled(&g_docs[idx]));
         if (!g_docs[idx].largeMode)
-            ApplyEditorHighlight(g_docs[idx].edit, g_docs[idx].path, g_darkMode);
+            ApplyEditorHighlightView(g_docs[idx].edit, g_docs[idx].path,
+                                     g_darkMode);
     }
     if (g_findVisible) FindRefresh(FALSE);
     UpdateTitle();
@@ -2107,12 +2179,46 @@ static void ShowDoc(int idx)
     g_docs[idx].mdDirty = TRUE;
 }
 
-static HFONT MakeMonoFont(int size)
+static HFONT MakeFontWithFace(const WCHAR *face, int size)
 {
-    return CreateFontA(size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                       ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                       DEFAULT_QUALITY, FIXED_PITCH | FF_MODERN,
-                       "Courier New");
+    LOGFONTW lf;
+    ZeroMemory(&lf, sizeof(lf));
+    if (size < 9) size = 9;
+    if (size > 48) size = 48;
+    /* Positive height keeps the cell height the same way the previous
+       CreateFontA(size, ...) call did. */
+    lf.lfHeight = size;
+    lf.lfWeight = FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfOutPrecision = OUT_DEFAULT_PRECIS;
+    lf.lfClipPrecision = CLIP_DEFAULT_PRECIS;
+    lf.lfQuality = DEFAULT_QUALITY;
+    lf.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
+    if (face && face[0])
+        lstrcpynW(lf.lfFaceName, face, LF_FACESIZE);
+    else
+        lstrcpynW(lf.lfFaceName, g_fontFace[0] ? g_fontFace : L"Courier New",
+                  LF_FACESIZE);
+    return CreateFontIndirectW(&lf);
+}
+
+static HFONT MakeEditorFont(int size)
+{
+    return MakeFontWithFace(g_fontFace, size);
+}
+
+static void SaveFontSettings(void)
+{
+    char v[16];
+    char *utf8;
+
+    wsprintfA(v, "%d", g_fontSize);
+    IniWrite("Editor", "FontSize", v);
+    utf8 = WideToUtf8Alloc(g_fontFace, -1);
+    if (utf8) {
+        IniWrite("Editor", "FontFace", utf8);
+        free(utf8);
+    }
 }
 
 /* Pick the initial editor size from the actual menu bar font so a fresh
@@ -2895,6 +3001,7 @@ static BOOL LoadDoc(Doc *d, const char *path)
     normalized = JNormalizeEolToCrlf(decoded ? decoded : "");
 
     EditorSetTextUtf8(d->edit, normalized ? normalized : "");
+    d->textLenDirty = TRUE;
     SendMessageW(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
     lstrcpynA(d->path, path, MAX_PATH);
     ApplyEditorHighlight(d->edit, path, g_darkMode);
@@ -2925,7 +3032,12 @@ static BOOL LoadDoc(Doc *d, const char *path)
     if (d->historyCount > 1 && d->historyPos >= 0 &&
         d->historyPos < d->historyCount - 1) {
         int last = d->historyCount - 1;
-        int answer = JMessageBox(d->edit,
+        int answer;
+        /* The editor has no final layout yet (NewDoc calls ShowDoc only
+           after LoadDoc returns). Keep it hidden behind the modal prompt so
+           the temporary 100x100 control never appears at the top-left. */
+        ShowWindow(d->edit, SW_HIDE);
+        answer = JMessageBox(g_hMain,
             Tr("history.draft_found",
                "A newer cached snapshot exists. Restore it?\n"
                "Choose No to keep the saved file and use Redo later."),
@@ -3031,6 +3143,8 @@ static HWND CreateDocEditorWindow(int idx)
            large files can be edited, not just displayed. */
         SendMessageW(edit, EM_EXLIMITTEXT, 0, 0x7FFFFFFE);
         SendMessageW(edit, WM_SETFONT, (WPARAM)d->font, TRUE);
+        g_editOldProc[idx] = (WNDPROC)SetWindowLongW(
+            edit, GWL_WNDPROC, (LONG)EditorSubclassProc);
     }
     d->wrapApplied = wrap;
     return edit;
@@ -3060,6 +3174,8 @@ static void RecreateDocEditor(int idx)
     g_suppressEditorChange = TRUE;
     d->restoring = TRUE;
 
+    Highlight_Invalidate(oldEdit);
+    g_editOldProc[idx] = NULL;
     DestroyWindow(oldEdit);
     d->edit = NULL;
     newEdit = CreateDocEditorWindow(idx);
@@ -3067,6 +3183,7 @@ static void RecreateDocEditor(int idx)
 
     if (newEdit) {
         if (text) EditorSetTextUtf8(newEdit, text);
+        d->textLenDirty = TRUE;
         ApplyControlScrollTheme(newEdit);
         ApplyEditorHighlight(newEdit, d->path, g_darkMode);
         ApplyEditorWrapState(newEdit, DocWrapEnabled(d));
@@ -3104,8 +3221,17 @@ static int NewDoc(const char *path)
     g_docs[idx].eol = JEOL_CRLF;
     g_docs[idx].markdownMode = FALSE;
     g_docs[idx].historyPos = -1;
-    g_docs[idx].font = MakeMonoFont(g_fontSize);
+    g_docs[idx].font = MakeEditorFont(g_fontSize);
+    /* Set the path before creating the editor so wrap style matches the
+       file type immediately and ShowDoc does not recreate a code editor. */
+    if (path && path[0])
+        lstrcpynA(g_docs[idx].path, path, MAX_PATH);
     g_docs[idx].edit = CreateDocEditorWindow(idx);
+    /* Keep the editor hidden until LoadDoc (including any cache-restore
+       prompt) has finished and ShowDoc applies the final layout. Otherwise
+       the freshly created 100x100 control flashes in the top-left corner. */
+    if (g_docs[idx].edit)
+        ShowWindow(g_docs[idx].edit, SW_HIDE);
 
     JBaseName(NULL, g_docs[idx].name, sizeof(g_docs[idx].name));
     if (!path || !path[0])
@@ -3123,12 +3249,19 @@ static int NewDoc(const char *path)
 
     if (path && path[0]) {
         if (!LoadDoc(&g_docs[idx], path)) {
+            /* Keep OpenPath's failure check intact even though path was set
+               early so the editor wrap style matches the file type. */
+            g_docs[idx].path[0] = '\0';
             JMessageBox(g_hMain, Tr("msg.open_failed", "Cannot open file."),
                         APP_NAME, MB_OK | MB_ICONERROR);
         }
     }
-    if (!g_docs[idx].largeMode)
-        ApplyEditorHighlight(g_docs[idx].edit, path ? path : "", g_darkMode);
+    if (!g_docs[idx].largeMode) {
+        if (path && path[0])
+            ApplyEditorHighlightView(g_docs[idx].edit, path, g_darkMode);
+        else
+            ApplyEditorHighlight(g_docs[idx].edit, "", g_darkMode);
+    }
     ShowDoc(idx);
     if (!path || !path[0]) {
         /* Keep an explicit empty root so Undo can return to the first buffer state. */
@@ -3166,6 +3299,8 @@ static BOOL CloseDoc(int idx, BOOL ask)
 
     if (HistSnapshotEditor(&g_docs[idx]))
         g_docs[idx].historyDirty = FALSE;
+    Highlight_Invalidate(g_docs[idx].edit);
+    g_editOldProc[idx] = NULL;
     DestroyWindow(g_docs[idx].edit);
     if (g_docs[idx].font) DeleteObject(g_docs[idx].font);
     HistFreeChain(&g_docs[idx]);
@@ -3176,8 +3311,11 @@ static BOOL CloseDoc(int idx, BOOL ask)
                    (g_docCount - idx - 1) * sizeof(Doc));
         MoveMemory(&g_tabClose[idx], &g_tabClose[idx + 1],
                    (g_docCount - idx - 1) * sizeof(HWND));
+        MoveMemory(&g_editOldProc[idx], &g_editOldProc[idx + 1],
+                   (g_docCount - idx - 1) * sizeof(WNDPROC));
     }
     g_tabClose[g_docCount - 1] = NULL;
+    g_editOldProc[g_docCount - 1] = NULL;
     --g_docCount;
 
     if (!g_docCount) {
@@ -3594,6 +3732,7 @@ static void LaunchCommand(const char *cmd, const char *workDir)
 }
 
 static void ShowToolsDialog(void);
+static void ShowFontDialog(void);
 
 static void RunCode(BOOL compileOnly)
 {
@@ -4042,6 +4181,7 @@ static void SyncActiveDocChange(int idx)
     if (g_suppressEditorChange) return;
 
     if (d->largeMode) d->largeLenDirty = TRUE;
+    d->textLenDirty = TRUE;
     d->editSignature = EditorSignature(d->edit);
     d->lastEditTick = GetTickCount();
     d->historyDirty = TRUE;
@@ -4097,7 +4237,13 @@ static void UpdateStatus(void)
            captured at load/save time instead. */
         chars = (int)d->largeTextLen;
     } else {
-        chars = (int)SendMessageW(d->edit, WM_GETTEXTLENGTH, 0, 0);
+        /* Cache the normal-document length too: polling RichEdit's whole-text
+           length on every timer tick keeps the UI thread busy on MB-sized files. */
+        if (d->textLenDirty) {
+            d->textLenCache = (LONG)SendMessageW(d->edit, WM_GETTEXTLENGTH, 0, 0);
+            d->textLenDirty = FALSE;
+        }
+        chars = (int)d->textLenCache;
     }
     if (chars < 0) chars = 0;
     needPreview = (d->mdDirty && !d->largeMode &&
@@ -4129,7 +4275,7 @@ static void UpdateStatus(void)
     if (docText) free(docText);
 }
 
-static void ChangeZoom(int delta)
+static void ApplyEditorFontChange(void)
 {
     int i;
     HFONT old;
@@ -4137,21 +4283,12 @@ static void ChangeZoom(int delta)
     POINT scrollPos;
     BOOL haveScroll = FALSE;
 
-    g_fontSize += delta;
-    if (g_fontSize < 9) g_fontSize = 9;
-    if (g_fontSize > 48) g_fontSize = 48;
-    {
-        char v[16];
-        wsprintfA(v, "%d", g_fontSize);
-        IniWrite("Editor", "FontSize", v);
-    }
-
     if (g_active >= 0 && g_active < g_docCount && g_docs[g_active].edit) {
         SendMessageW(g_docs[g_active].edit, EM_GETSEL,
                      (WPARAM)&selStart, (LPARAM)&selEnd);
         ZeroMemory(&scrollPos, sizeof(scrollPos));
-        haveScroll = SendMessageW(g_docs[g_active].edit, EM_GETSCROLLPOS, 0,
-                                  (LPARAM)&scrollPos) != 0;
+        haveScroll = (SendMessageW(g_docs[g_active].edit, EM_GETSCROLLPOS, 0,
+                                   (LPARAM)&scrollPos) != 0);
     }
 
     g_suppressEditorChange = TRUE;
@@ -4159,10 +4296,12 @@ static void ChangeZoom(int delta)
         HWND edit = g_docs[i].edit;
         if (!edit || !IsWindow(edit)) continue;
         old = g_docs[i].font;
-        g_docs[i].font = MakeMonoFont(g_fontSize);
+        g_docs[i].font = MakeEditorFont(g_fontSize);
         SendMessageW(edit, WM_SETFONT, (WPARAM)g_docs[i].font, FALSE);
         if (old) DeleteObject(old);
     }
+    if (g_monoFont) DeleteObject(g_monoFont);
+    g_monoFont = MakeEditorFont(g_fontSize);
     g_suppressEditorChange = FALSE;
 
     if (g_active >= 0 && g_active < g_docCount && g_docs[g_active].edit) {
@@ -4176,6 +4315,15 @@ static void ChangeZoom(int delta)
         UpdateWindow(edit);
         if (g_findVisible) FindRefresh(FALSE);
     }
+}
+
+static void ChangeZoom(int delta)
+{
+    g_fontSize += delta;
+    if (g_fontSize < 9) g_fontSize = 9;
+    if (g_fontSize > 48) g_fontSize = 48;
+    SaveFontSettings();
+    ApplyEditorFontChange();
 }
 
 /* ------------------------------------------------------------------ */
@@ -4627,6 +4775,7 @@ static void FindRefresh(BOOL selectNearest)
                          (WPARAM)g_findMatches[idx].start,
                          (LPARAM)g_findMatches[idx].end);
             SendMessageW(d->edit, EM_SCROLLCARET, 0, 0);
+            ScheduleViewportHighlight();
         }
         FindApplyMarks(d->edit, text, textLen);
     } else {
@@ -4683,6 +4832,7 @@ static void FindStep(int dir)
     SendMessageW(d->edit, EM_SCROLLCARET, 0, 0);
     FindApplyMarks(d->edit, NULL, 0);
     FindUpdateInfo();
+    ScheduleViewportHighlight();
 }
 
 static void AfterFindDocUpdate(Doc *d)
@@ -4737,6 +4887,7 @@ static void FindReplaceOne(void)
     SendMessageW(d->edit, EM_SETSEL, (WPARAM)start, (LPARAM)end);
     SendMessageW(d->edit, EM_REPLACESEL, TRUE, (LPARAM)(repl ? repl : L""));
     SendMessageW(d->edit, EM_SCROLLCARET, 0, 0);
+    ScheduleViewportHighlight();
     if (repl) free(repl);
 
     AfterFindDocUpdate(d);
@@ -4793,6 +4944,7 @@ static void FindReplaceAll(void)
     HistCheckpoint(d);
     d->restoring = TRUE;
     EditorSetTextWide(d->edit, out);
+    d->textLenDirty = TRUE;
     SendMessageW(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
     d->restoring = FALSE;
 
@@ -4992,6 +5144,7 @@ static void JsonFormatBuiltin(void)
     HistCheckpoint(d);
     d->restoring = TRUE;
     EditorSetTextUtf8(d->edit, formatted);
+    d->textLenDirty = TRUE;
     SendMessageW(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
     d->restoring = FALSE;
     free(formatted);
@@ -5151,6 +5304,8 @@ static HMENU BuildEditMenu(void)
                 ID_EDIT_FIND,
                 Tr("edit.find", "Find / Replace...\tCtrl+F"));
     AppendMenuA(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(m, MF_STRING, ID_EDIT_FONT,
+                Tr("edit.font", "Select &Font..."));
     AppendMenuA(m, MF_STRING, ID_EDIT_ZOOM_OUT,
                 Tr("edit.zoom_out", "Decrease Font\tCtrl+-"));
     AppendMenuA(m, MF_STRING, ID_EDIT_ZOOM_IN,
@@ -6157,6 +6312,488 @@ static BOOL PromptText(const char *title, const char *label,
     return g_promptAccepted;
 }
 
+/* ------------------------------------------------------------------ */
+/* Select Font dialog                                                  */
+/* Fonts are enumerated only when this dialog opens, so startup stays   */
+/* fast and the Edit menu never grows with the installed font list.    */
+/* ------------------------------------------------------------------ */
+
+#define FONT_CLIENT_W 480
+#define FONT_CLIENT_H 408
+
+typedef struct {
+    WCHAR (*names)[LF_FACESIZE];
+    int count;
+    int cap;
+} FontNameList;
+
+static HFONT g_fontPreviewFont = NULL;
+static WNDPROC g_fontFamOldProc = NULL;
+static WNDPROC g_fontSizeOldProc = NULL;
+
+/* Standard LISTBOX controls keep a classic light scrollbar even when
+   DarkMode_Explorer is set. Paint a slim dark scrollbar over the native
+   non-client bar; hit testing and dragging remain handled by the listbox. */
+static void PaintFontListScrollbar(HWND hwnd)
+{
+    SCROLLINFO si;
+    RECT wr, cr;
+    POINT org;
+    HDC dc;
+    HBRUSH brush;
+    HBRUSH arrowBrush;
+    HPEN oldPen;
+    HGDIOBJ oldBrush;
+    int sbX, sbY, sbW, sbH;
+    int arrowH, trackTop, trackH, midX;
+    int total, page, pos, posRange, thumbH, thumbY;
+    int winW, winH;
+
+    if (!g_darkMode || !hwnd || !IsWindow(hwnd)) return;
+    if (!GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr)) return;
+    org.x = 0; org.y = 0;
+    ClientToScreen(hwnd, &org);
+    winW = wr.right - wr.left;
+    winH = wr.bottom - wr.top;
+    sbX = org.x - wr.left + cr.right;
+    sbY = org.y - wr.top + cr.top;
+    sbW = winW - sbX;
+    if (sbW <= 0) sbW = GetSystemMetrics(SM_CXVSCROLL);
+    if (sbW > 24) sbW = GetSystemMetrics(SM_CXVSCROLL);
+    sbH = cr.bottom - cr.top;
+    if (sbH <= 0) return;
+
+    dc = GetWindowDC(hwnd);
+    if (!dc) return;
+
+    /* Track background. */
+    brush = CreateSolidBrush(RGB(26, 26, 26));
+    oldBrush = SelectObject(dc, brush);
+    RECT barRect;
+    barRect.left = sbX; barRect.top = sbY;
+    barRect.right = sbX + sbW; barRect.bottom = sbY + sbH;
+    FillRect(dc, &barRect, brush);
+    SelectObject(dc, oldBrush);
+    DeleteObject(brush);
+
+    arrowH = GetSystemMetrics(SM_CYVSCROLL);
+    if (arrowH < 10) arrowH = 14;
+    trackTop = sbY + arrowH;
+    trackH = sbH - arrowH * 2;
+
+    ZeroMemory(&si, sizeof(si));
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    if (GetScrollInfo(hwnd, SB_VERT, &si)) {
+        total = si.nMax - si.nMin + 1;
+        page = (int)si.nPage;
+        pos = si.nPos - si.nMin;
+        if (page < 1) page = 1;
+        if (total > 0 && trackH > 0) {
+            if (total > page) {
+                posRange = total - page;
+                thumbH = (int)(((long long)trackH * page) / total);
+                if (thumbH < 24) thumbH = 24;
+                if (thumbH > trackH) thumbH = trackH;
+                if (pos < 0) pos = 0;
+                if (pos > posRange) pos = posRange;
+                thumbY = trackTop +
+                    (int)(((long long)(trackH - thumbH) * pos) / posRange);
+                brush = CreateSolidBrush(RGB(96, 96, 96));
+                oldBrush = SelectObject(dc, brush);
+                oldPen = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+                RoundRect(dc, sbX + (sbW - 7) / 2, thumbY + 2,
+                          sbX + (sbW - 7) / 2 + 7, thumbY + thumbH - 2,
+                          7, 7);
+                SelectObject(dc, oldPen);
+                SelectObject(dc, oldBrush);
+                DeleteObject(brush);
+            }
+        }
+    }
+
+    /* Arrow chevrons. */
+    midX = sbX + sbW / 2;
+    arrowBrush = CreateSolidBrush(RGB(155, 155, 155));
+    oldBrush = SelectObject(dc, arrowBrush);
+    oldPen = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+    if (arrowH >= 10) {
+        POINT up[3];
+        POINT down[3];
+        int cy = sbY + arrowH / 2;
+        up[0].x = midX;     up[0].y = cy - 4;
+        up[1].x = midX - 4; up[1].y = cy + 3;
+        up[2].x = midX + 4; up[2].y = cy + 3;
+        Polygon(dc, up, 3);
+        cy = sbY + sbH - arrowH / 2;
+        down[0].x = midX;     down[0].y = cy + 4;
+        down[1].x = midX - 4; down[1].y = cy - 3;
+        down[2].x = midX + 4; down[2].y = cy - 3;
+        Polygon(dc, down, 3);
+    }
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(arrowBrush);
+    ReleaseDC(hwnd, dc);
+}
+
+static LRESULT CALLBACK FontListSubclassProc(HWND hwnd, UINT msg,
+                                             WPARAM wp, LPARAM lp)
+{
+    WNDPROC old = (GetDlgCtrlID(hwnd) == IDC_FONT_FAMILY)
+                      ? g_fontFamOldProc : g_fontSizeOldProc;
+    LRESULT result;
+
+    if (!old) return DefWindowProcA(hwnd, msg, wp, lp);
+    result = CallWindowProcA(old, hwnd, msg, wp, lp);
+    if (msg == WM_NCDESTROY) {
+        if (GetDlgCtrlID(hwnd) == IDC_FONT_FAMILY) g_fontFamOldProc = NULL;
+        else g_fontSizeOldProc = NULL;
+        return result;
+    }
+    if (g_darkMode) {
+        switch (msg) {
+        case WM_NCPAINT:
+        case WM_NCACTIVATE:
+        case WM_VSCROLL:
+        case WM_MOUSEWHEEL:
+        case WM_KEYDOWN:
+        case WM_LBUTTONUP:
+        case WM_NCLBUTTONDOWN:
+        case WM_NCLBUTTONUP:
+        case WM_NCMOUSEMOVE:
+            PaintFontListScrollbar(hwnd);
+            break;
+        }
+    }
+    return result;
+}
+
+static int CALLBACK FontNameEnumProcW(const LOGFONTW *lf,
+                                      const TEXTMETRICW *tm, DWORD type,
+                                      LPARAM lp)
+{
+    FontNameList *list = (FontNameList *)lp;
+    int i;
+    WCHAR *grown;
+
+    (void)tm;
+    (void)type;
+    if (!list || !lf || !lf->lfFaceName[0]) return 1;
+    if (lf->lfFaceName[0] == L'@') return 1; /* vertical writing faces */
+    for (i = 0; i < list->count; ++i) {
+        if (lstrcmpiW(list->names[i], lf->lfFaceName) == 0) return 1;
+    }
+    if (list->count >= list->cap) {
+        int nextCap = list->cap > 0 ? list->cap * 2 : 64;
+        grown = (WCHAR *)realloc(list->names,
+                                 (size_t)nextCap * sizeof(*list->names));
+        if (!grown) return 1;
+        list->names = (WCHAR (*)[LF_FACESIZE])grown;
+        list->cap = nextCap;
+    }
+    lstrcpynW(list->names[list->count], lf->lfFaceName, LF_FACESIZE);
+    ++list->count;
+    return 1;
+}
+
+static int CompareFontNamesW(const void *a, const void *b)
+{
+    return lstrcmpiW((const WCHAR *)a, (const WCHAR *)b);
+}
+
+static void CollectSystemFonts(FontNameList *list)
+{
+    HDC dc;
+    LOGFONTW filter;
+
+    ZeroMemory(list, sizeof(*list));
+    dc = GetDC(NULL);
+    if (!dc) return;
+    ZeroMemory(&filter, sizeof(filter));
+    filter.lfCharSet = DEFAULT_CHARSET;
+    EnumFontFamiliesExW(dc, &filter, FontNameEnumProcW, (LPARAM)list, 0);
+    ReleaseDC(NULL, dc);
+    if (list->count > 1) {
+        qsort(list->names, (size_t)list->count, sizeof(list->names[0]),
+              CompareFontNamesW);
+    }
+}
+
+static BOOL FontDialogSelectedFace(HWND dlg, WCHAR *out, int outCount)
+{
+    HWND list = GetDlgItem(dlg, IDC_FONT_FAMILY);
+    int sel, len;
+
+    if (!out || outCount <= 0) return FALSE;
+    out[0] = 0;
+    if (!list) return FALSE;
+    sel = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+    if (sel == LB_ERR) return FALSE;
+    len = (int)SendMessageW(list, LB_GETTEXTLEN, (WPARAM)sel, 0);
+    if (len < 0) return FALSE;
+    if (len >= outCount) len = outCount - 1;
+    SendMessageW(list, LB_GETTEXT, (WPARAM)sel, (LPARAM)out);
+    out[len] = 0;
+    return out[0] != 0;
+}
+
+static int FontDialogSelectedSize(HWND dlg)
+{
+    HWND list = GetDlgItem(dlg, IDC_FONT_SIZE);
+    int sel;
+
+    if (!list) return g_fontSize;
+    sel = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+    if (sel == LB_ERR) return g_fontSize;
+    return sel + 9;
+}
+
+static void UpdateFontDialogPreview(HWND dlg)
+{
+    WCHAR face[LF_FACESIZE];
+    HWND preview;
+    HFONT oldFont = g_fontPreviewFont;
+    int size;
+
+    if (!FontDialogSelectedFace(dlg, face, LF_FACESIZE))
+        lstrcpynW(face, g_fontFace, LF_FACESIZE);
+    size = FontDialogSelectedSize(dlg);
+    preview = GetDlgItem(dlg, IDC_FONT_PREVIEW);
+    if (!preview) return;
+    g_fontPreviewFont = MakeFontWithFace(face, size);
+    SendMessageW(preview, WM_SETFONT, (WPARAM)g_fontPreviewFont, TRUE);
+    if (oldFont) DeleteObject(oldFont);
+    InvalidateRect(preview, NULL, TRUE);
+}
+
+static void AcceptFontDialog(HWND dlg)
+{
+    WCHAR face[LF_FACESIZE];
+    int size;
+
+    if (!FontDialogSelectedFace(dlg, face, LF_FACESIZE)) return;
+    size = FontDialogSelectedSize(dlg);
+    if (size < 9) size = 9;
+    if (size > 48) size = 48;
+    lstrcpynW(g_fontFace, face, LF_FACESIZE);
+    g_fontSize = size;
+    SaveFontSettings();
+    DestroyWindow(dlg);
+    /* Apply after closing the modal dialog so highlight/scroll updates run
+       against the main window's normal message flow. */
+    ApplyEditorFontChange();
+}
+
+static LRESULT CALLBACK FontWndProc(HWND dlg, UINT msg, WPARAM wp,
+                                    LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE: {
+        FontNameList list;
+        HWND h;
+        WCHAR num[16];
+        int i, sel, curSize;
+
+        g_fontPreviewFont = NULL;
+        ApplyDarkTitleBar(dlg);
+
+        h = CreateWindowA("STATIC", Tr("font.family", "Font:"),
+            WS_CHILD | WS_VISIBLE, 16, 12, 220, 18,
+            dlg, NULL, g_hInst, NULL);
+        SendMessageA(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        h = CreateWindowA("STATIC", Tr("font.size", "Size:"),
+            WS_CHILD | WS_VISIBLE, 354, 12, 110, 18,
+            dlg, NULL, g_hInst, NULL);
+        SendMessageA(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+
+        h = CreateWindowExW(0, L"LISTBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL |
+            LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_TABSTOP,
+            16, 36, 326, 224, dlg,
+            (HMENU)(INT_PTR)IDC_FONT_FAMILY, g_hInst, NULL);
+        SendMessageW(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        ApplyControlScrollTheme(h);
+        g_fontFamOldProc = (WNDPROC)SetWindowLongW(
+            h, GWL_WNDPROC, (LONG)FontListSubclassProc);
+        CollectSystemFonts(&list);
+        for (i = 0; i < list.count; ++i)
+            SendMessageW(h, LB_ADDSTRING, 0, (LPARAM)list.names[i]);
+        if (list.count == 0)
+            SendMessageW(h, LB_ADDSTRING, 0, (LPARAM)L"Courier New");
+        sel = (int)SendMessageW(h, LB_FINDSTRINGEXACT, (WPARAM)-1,
+                                (LPARAM)g_fontFace);
+        if (sel == LB_ERR) sel = 0;
+        SendMessageW(h, LB_SETCURSEL, (WPARAM)sel, 0);
+        if (sel > 3)
+            SendMessageW(h, LB_SETTOPINDEX, (WPARAM)(sel - 3), 0);
+        free(list.names);
+
+        h = CreateWindowExW(0, L"LISTBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL |
+            LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_TABSTOP,
+            354, 36, 110, 224, dlg,
+            (HMENU)(INT_PTR)IDC_FONT_SIZE, g_hInst, NULL);
+        SendMessageW(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        ApplyControlScrollTheme(h);
+        g_fontSizeOldProc = (WNDPROC)SetWindowLongW(
+            h, GWL_WNDPROC, (LONG)FontListSubclassProc);
+        for (i = 9; i <= 48; ++i) {
+            wsprintfW(num, L"%d", i);
+            SendMessageW(h, LB_ADDSTRING, 0, (LPARAM)num);
+        }
+        curSize = g_fontSize;
+        if (curSize < 9) curSize = 9;
+        if (curSize > 48) curSize = 48;
+        sel = curSize - 9;
+        SendMessageW(h, LB_SETCURSEL, (WPARAM)sel, 0);
+        if (sel > 4)
+            SendMessageW(h, LB_SETTOPINDEX, (WPARAM)(sel - 4), 0);
+
+        h = CreateWindowA("STATIC", Tr("font.preview", "Preview:"),
+            WS_CHILD | WS_VISIBLE, 16, 270, 200, 18,
+            dlg, NULL, g_hInst, NULL);
+        SendMessageA(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+
+        h = CreateWindowA("STATIC", "AaBbCc 0123456789  JDEdit",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | SS_CENTER | SS_CENTERIMAGE,
+            16, 292, 448, 60, dlg,
+            (HMENU)(INT_PTR)IDC_FONT_PREVIEW, g_hInst, NULL);
+        SendMessageA(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+
+        h = CreateWindowA("BUTTON", Tr("button.ok", "OK"),
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            278, 366, 88, 28, dlg, (HMENU)(INT_PTR)IDC_BTN_OK,
+            g_hInst, NULL);
+        SendMessageA(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        h = CreateWindowA("BUTTON", Tr("button.cancel", "Cancel"),
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            376, 366, 88, 28, dlg, (HMENU)(INT_PTR)IDC_BTN_CANCEL,
+            g_hInst, NULL);
+        SendMessageA(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+
+        UpdateFontDialogPreview(dlg);
+        SetFocus(GetDlgItem(dlg, IDC_FONT_FAMILY));
+        return 0;
+    }
+
+    case WM_DRAWITEM:
+        DrawFlatButton((DRAWITEMSTRUCT *)lp);
+        return TRUE;
+
+    case WM_COMMAND: {
+        WORD id = LOWORD(wp);
+        WORD code = HIWORD(wp);
+
+        if (id == IDOK || id == IDC_BTN_OK) {
+            AcceptFontDialog(dlg);
+            return 0;
+        }
+        if (id == IDCANCEL || id == IDC_BTN_CANCEL) {
+            DestroyWindow(dlg);
+            return 0;
+        }
+        if (id == IDC_FONT_FAMILY || id == IDC_FONT_SIZE) {
+            if (code == LBN_SELCHANGE) {
+                UpdateFontDialogPreview(dlg);
+                return 0;
+            }
+            if (id == IDC_FONT_FAMILY && code == LBN_DBLCLK) {
+                AcceptFontDialog(dlg);
+                return 0;
+            }
+        }
+        break;
+    }
+
+    case WM_ERASEBKGND: {
+        RECT rc;
+        GetClientRect(dlg, &rc);
+        FillRect((HDC)wp, &rc, g_statusBrush);
+        return 1;
+    }
+
+    case WM_CTLCOLORDLG:
+        return (LRESULT)g_statusBrush;
+
+    case WM_CTLCOLORLISTBOX:
+        SetTextColor((HDC)wp, ThemeEditorFg());
+        SetBkColor((HDC)wp, ThemeEditorBg());
+        return (LRESULT)(g_darkMode ? g_consoleBrush : g_editorBrush);
+
+    case WM_CTLCOLORSTATIC:
+        SetTextColor((HDC)wp, ThemeStatusFg());
+        SetBkColor((HDC)wp, ThemeStatusBg());
+        return (LRESULT)g_statusBrush;
+
+    case WM_DESTROY:
+        if (g_fontPreviewFont) {
+            DeleteObject(g_fontPreviewFont);
+            g_fontPreviewFont = NULL;
+        }
+        return 0;
+
+    case WM_CLOSE:
+        DestroyWindow(dlg);
+        return 0;
+    }
+    return DefWindowProcA(dlg, msg, wp, lp);
+}
+
+static void ShowFontDialog(void)
+{
+    static BOOL registered = FALSE;
+    WNDCLASSA wc;
+    HWND dlg;
+    MSG msg;
+    RECT rc, workArea, clientRect;
+    int x, y, w, h;
+    DWORD style = WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE;
+    DWORD exStyle = WS_EX_DLGMODALFRAME;
+
+    if (!registered) {
+        ZeroMemory(&wc, sizeof(wc));
+        wc.lpfnWndProc = FontWndProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = g_statusBrush;
+        wc.lpszClassName = "JDEditFontWindow";
+        RegisterClassA(&wc);
+        registered = TRUE;
+    }
+
+    SetRect(&clientRect, 0, 0, FONT_CLIENT_W, FONT_CLIENT_H);
+    AdjustWindowRectEx(&clientRect, style, FALSE, exStyle);
+    w = clientRect.right - clientRect.left;
+    h = clientRect.bottom - clientRect.top;
+
+    EnableWindow(g_hMain, FALSE);
+    GetWindowRect(g_hMain, &rc);
+    x = rc.left + ((rc.right - rc.left) - w) / 2;
+    y = rc.top + ((rc.bottom - rc.top) - h) / 2;
+    SystemParametersInfoA(SPI_GETWORKAREA, 0, &workArea, 0);
+    if (x < workArea.left) x = workArea.left;
+    if (y < workArea.top) y = workArea.top;
+    if (x + w > workArea.right) x = workArea.right - w;
+    if (y + h > workArea.bottom) y = workArea.bottom - h;
+
+    dlg = CreateWindowExA(exStyle, "JDEditFontWindow",
+                          Tr("font.title", "Select Font"), style,
+                          x, y, w, h, g_hMain, NULL, g_hInst, NULL);
+    if (dlg) {
+        ApplyDarkTitleBar(dlg);
+        while (IsWindow(dlg)) {
+            if (GetMessageA(&msg, NULL, 0, 0) <= 0) break;
+            if (!IsDialogMessageA(dlg, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+        }
+    }
+    EnableWindow(g_hMain, TRUE);
+    SetForegroundWindow(g_hMain);
+}
+
 #ifndef TCM_HITTEST
 #define TCM_HITTEST (TCM_FIRST + 13)
 #endif
@@ -6296,11 +6933,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE: {
         int i;
         g_hMain = hwnd;
+        g_normalWindowRectValid = FALSE;
+        if (GetWindowRect(hwnd, &g_normalWindowRect))
+            g_normalWindowRectValid = TRUE;
         g_uiFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
         if (g_fontSize <= 0) {
             g_fontSize = DefaultEditorFontSize();
         }
-        g_monoFont = MakeMonoFont(g_fontSize);
+        g_monoFont = MakeEditorFont(g_fontSize);
         RunnerInit(&g_runner);
         ApplyMainMenu();
 
@@ -6362,8 +7002,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_SIZE:
         Layout();
-        if (wp != SIZE_MINIMIZED)
+        if (wp != SIZE_MINIMIZED) {
+            if (wp == SIZE_RESTORED && !IsZoomed(hwnd) && !IsIconic(hwnd) &&
+                GetWindowRect(hwnd, &g_normalWindowRect)) {
+                g_normalWindowRectValid = TRUE;
+            }
             SetTimer(hwnd, 3, 60, NULL);
+        }
+        return 0;
+
+    case WM_MOVE:
+        if (g_hMain && !IsZoomed(hwnd) && !IsIconic(hwnd) &&
+            GetWindowRect(hwnd, &g_normalWindowRect)) {
+            g_normalWindowRectValid = TRUE;
+        }
         return 0;
 
     case WM_DROPFILES: {
@@ -6644,6 +7296,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (idx >= 0) {
                 SendMessageW(g_docs[idx].edit, EM_SETMODIFY, FALSE, 0);
                 if (g_docs[idx].largeMode) g_docs[idx].largeLenDirty = TRUE;
+                g_docs[idx].textLenDirty = TRUE;
+                Highlight_Invalidate(g_docs[idx].edit);
+                if (idx == g_active && !g_docs[idx].largeMode)
+                    ScheduleEditHighlight();
                 g_docs[idx].editSignature = EditorSignature(g_docs[idx].edit);
                 g_docs[idx].lastEditTick = GetTickCount();
                 g_docs[idx].historyDirty = !g_docs[idx].largeMode;
@@ -6720,6 +7376,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 lstrcpynA(g_docs[idx].name, "new-markdown.md",
                           sizeof(g_docs[idx].name));
                 EditorSetTextUtf8(g_docs[idx].edit, MDDefaultTemplate());
+                g_docs[idx].textLenDirty = TRUE;
                 g_docs[idx].editSignature = EditorSignature(g_docs[idx].edit);
                 g_docs[idx].mdDirty = TRUE;
                 g_docs[idx].modified = TRUE;
@@ -6824,6 +7481,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             return 0;
         }
+        case ID_EDIT_FONT:
+            ShowFontDialog();
+            return 0;
         case ID_EDIT_ZOOM_OUT:
         case IDM_ACT_ZOOM_OUT:
             if (GetFocus() == g_outEdit)
@@ -6913,9 +7573,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             UpdateTitle();
                         }
                     }
-                    if (Highlight_IsCodePath(active->path))
-                        ApplyEditorHighlight(active->edit, active->path,
-                                             g_darkMode);
                 }
             }
             if (g_reloadAfterRun >= 0 && g_reloadTick &&
@@ -6926,8 +7583,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (idx < g_docCount && g_docs[idx].path[0] &&
                     !g_docs[idx].modified) {
                     LoadDoc(&g_docs[idx], g_docs[idx].path);
-                    ApplyEditorHighlight(g_docs[idx].edit,
-                                         g_docs[idx].path, g_darkMode);
+                    if (!g_docs[idx].largeMode)
+                        ApplyEditorHighlightView(g_docs[idx].edit,
+                                                 g_docs[idx].path, g_darkMode);
                 }
             }
         } else if (wp == 2) {
@@ -6945,6 +7603,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == 3) {
             KillTimer(hwnd, 3);
             RepairActiveEditorScroll();
+        } else if (wp == 4) {
+            Doc *active = ActiveDoc();
+            KillTimer(hwnd, 4);
+            if (active && active->edit && !active->largeMode)
+                ApplyEditorHighlight(active->edit, active->path, g_darkMode);
+        } else if (wp == 5) {
+            Doc *active = ActiveDoc();
+            KillTimer(hwnd, 5);
+            if (active && active->edit && !active->largeMode)
+                ApplyEditorHighlightView(active->edit, active->path,
+                                         g_darkMode);
         }
         return 0;
 
@@ -6976,7 +7645,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             RECT rc;
             char v[32];
-            GetWindowRect(hwnd, &rc);
+            /* Persist only normal window bounds, never the maximized or
+               minimized window rectangle. */
+            if (!IsZoomed(hwnd) && !IsIconic(hwnd) &&
+                GetWindowRect(hwnd, &rc)) {
+                g_normalWindowRect = rc;
+                g_normalWindowRectValid = TRUE;
+            }
+            if (!g_normalWindowRectValid) {
+                WINDOWPLACEMENT wpl;
+                ZeroMemory(&wpl, sizeof(wpl));
+                wpl.length = sizeof(wpl);
+                if (GetWindowPlacement(hwnd, &wpl)) {
+                    g_normalWindowRect = wpl.rcNormalPosition;
+                    g_normalWindowRectValid = TRUE;
+                } else {
+                    GetWindowRect(hwnd, &g_normalWindowRect);
+                    g_normalWindowRectValid = TRUE;
+                }
+            }
+            rc = g_normalWindowRect;
             wsprintfA(v, "%d", rc.left); IniWrite("Window", "X", v);
             wsprintfA(v, "%d", rc.top); IniWrite("Window", "Y", v);
             wsprintfA(v, "%d", rc.right - rc.left); IniWrite("Window", "Width", v);

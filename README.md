@@ -37,7 +37,8 @@ syntax\
 - UTF-8, UTF-8 BOM, ANSI, and UTF-16 LE encodings.
 - CRLF, LF, and CR line endings.
 - Large-file streaming mode for files over 4 MB; tested with files up to 300 MB.
-- Adjustable font size and word wrap.
+- Selectable system font and font size from the Edit menu, with live preview, plus adjustable word wrap.
+- Font face and size are remembered in `JDEdit.ini`.
 - Word wrap is enabled by default for prose and general text files; source-code and engineering files keep horizontal scrolling for predictable navigation.
 - Status bar showing cursor position, character count, file type, encoding, line ending, and save state.
 - Command-line file opening and standard open, save, and save-as workflows.

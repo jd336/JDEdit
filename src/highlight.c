@@ -9,6 +9,24 @@
 #ifndef EM_SETCHARFORMAT
 #define EM_SETCHARFORMAT (WM_USER + 68)
 #endif
+#ifndef EM_GETLINECOUNT
+#define EM_GETLINECOUNT 0x00BA
+#endif
+#ifndef EM_LINEINDEX
+#define EM_LINEINDEX 0x00BB
+#endif
+#ifndef EM_GETFIRSTVISIBLELINE
+#define EM_GETFIRSTVISIBLELINE 0x00CE
+#endif
+#ifndef EM_HIDESELECTION
+#define EM_HIDESELECTION (WM_USER + 63)
+#endif
+#ifndef EM_GETSCROLLPOS
+#define EM_GETSCROLLPOS (WM_USER + 221)
+#endif
+#ifndef EM_SETSCROLLPOS
+#define EM_SETSCROLLPOS (WM_USER + 222)
+#endif
 #ifndef SCF_SELECTION
 #define SCF_SELECTION 0x0001
 #endif
@@ -36,7 +54,14 @@ WINBASEAPI int WINAPI WideCharToMultiByte(UINT CodePage, DWORD dwFlags,
 #define MAX_WORDS 512
 #define WORD_LEN 40
 #define SYN_PATH_LEN MAX_PATH
-#define MAX_HIGHLIGHT_CHARS 400000
+/* Viewport formatting is fast up to a few hundred thousand characters. Beyond
+   this size RichEdit's per-selection formatting degrades sharply, so very large
+   code files fall back to clean, uncoloured text instead of stalling the UI. */
+#define MAX_HIGHLIGHT_CHARS 800000
+#define HL_VIEW_PAD_LINES 8
+#define HL_INITIAL_SPANS 1024
+#define HL_WORD_HASH_SIZE 1024
+#define HL_WORD_HASH_MASK (HL_WORD_HASH_SIZE - 1)
 
 typedef struct {
     char lineComment[8];
@@ -50,6 +75,8 @@ typedef struct {
     int typeCount;
     char keywords[MAX_WORDS][WORD_LEN];
     char types[MAX_WORDS][WORD_LEN];
+    int kwHash[HL_WORD_HASH_SIZE];
+    int tyHash[HL_WORD_HASH_SIZE];
 } SyntaxDef;
 
 /* CHARFORMATW / CHARFORMAT2W compatible layout. RichEdit 4.1 is a Unicode
@@ -66,11 +93,33 @@ typedef struct {
     WCHAR szFaceName[32];
 } JCharFormatW;
 
+/* One syntax-colored span in RichEdit UTF-16 character units. */
+typedef struct {
+    int start;
+    int end;
+    unsigned char kind;
+} HlSpan;
+
+/* Viewport highlight cache for the active editor. The full document is
+   tokenized once into lightweight spans; only spans intersecting the visible
+   viewport (plus a small overscan) are sent to RichEdit as character formats. */
+typedef struct {
+    HWND edit;
+    char lang[32];
+    BOOL dark;
+    BOOL valid;
+    HlSpan *spans;
+    int spanCount;
+    int spanCap;
+    int paintedStart;
+    int paintedEnd;
+} HighlightCache;
+
 static char g_exeDir[MAX_PATH] = "";
 static char g_loadedLang[32] = "";
 static SyntaxDef g_syntax;
 static HMODULE g_riched = NULL;
-static int *g_b2w = NULL;
+static HighlightCache g_hl;
 
 static char *GetEditorTextUtf8(HWND edit)
 {
@@ -225,6 +274,8 @@ static void TokenizeWordList(char words[][WORD_LEN], int *count, char *line)
     }
 }
 
+static void BuildWordHash(char words[][WORD_LEN], int count, int *table);
+
 static void ResetSyntax(SyntaxDef *s)
 {
     ZeroMemory(s, sizeof(*s));
@@ -321,6 +372,8 @@ static BOOL LoadSyntax(const char *lang)
     }
 
     free(text);
+    BuildWordHash(g_syntax.keywords, g_syntax.keywordCount, g_syntax.kwHash);
+    BuildWordHash(g_syntax.types, g_syntax.typeCount, g_syntax.tyHash);
     return TRUE;
 }
 
@@ -338,16 +391,54 @@ static BOOL IsWordChar(char c, BOOL first)
     return !first && c >= '0' && c <= '9';
 }
 
-static int FindWord(const char words[][WORD_LEN], int count,
-                    const char *text, int start, int len)
+static unsigned int WordHashRange(const char *text, int start, int len)
+{
+    unsigned int h = 2166136261u;
+    int i;
+    for (i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)text[start + i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        h ^= (unsigned int)c;
+        h *= 16777619u;
+    }
+    return h & HL_WORD_HASH_MASK;
+}
+
+static BOOL WordEqualsNoCase(const char *word, const char *text, int len)
 {
     int i;
-    char word[WORD_LEN];
-    if (len <= 0 || len >= WORD_LEN) return -1;
-    memcpy(word, text + start, len);
-    word[len] = '\0';
+    for (i = 0; i < len; ++i) {
+        int a = (unsigned char)word[i];
+        int b = (unsigned char)text[i];
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+        if (a != b || a == 0) return FALSE;
+    }
+    return word[len] == '\0';
+}
+
+static void BuildWordHash(char words[][WORD_LEN], int count, int *table)
+{
+    int i;
+    ZeroMemory(table, HL_WORD_HASH_SIZE * sizeof(int));
     for (i = 0; i < count; ++i) {
-        if (lstrcmpiA(words[i], word) == 0) return i;
+        int len = (int)strlen(words[i]);
+        unsigned int h = WordHashRange(words[i], 0, len);
+        while (table[h]) h = (h + 1) & HL_WORD_HASH_MASK;
+        table[h] = i + 1;
+    }
+}
+
+static int FindWordHashed(char words[][WORD_LEN], const int *table,
+                          const char *text, int start, int len)
+{
+    unsigned int h;
+    if (len <= 0 || len >= WORD_LEN) return -1;
+    h = WordHashRange(text, start, len);
+    while (table[h]) {
+        int idx = table[h] - 1;
+        if (WordEqualsNoCase(words[idx], text + start, len)) return idx;
+        h = (h + 1) & HL_WORD_HASH_MASK;
     }
     return -1;
 }
@@ -381,11 +472,10 @@ static COLORREF TokenColor(int kind, BOOL dark)
     }
 }
 
-static void ColorRange(HWND edit, int start, int end, COLORREF color)
+/* Color a UTF-16 range. The caller controls redraw and selection visibility. */
+static void ColorRangeWide(HWND edit, int ws, int we, COLORREF color)
 {
     JCharFormatW cf;
-    int ws = g_b2w ? g_b2w[start] : start;
-    int we = g_b2w ? g_b2w[end] : end;
 
     if (we <= ws) return;
     SendMessageW(edit, EM_SETSEL, (WPARAM)ws, (LPARAM)we);
@@ -427,33 +517,69 @@ static const char *LanguageForPath(const char *path)
     return "";
 }
 
-static int ScanMarkup(const char *text, int i, HWND edit, BOOL dark)
+static void AddSpan(HlSpan **spans, int *count, int *cap,
+                    int startByte, int endByte, int kind, const int *b2w)
 {
-    int n = (int)strlen(text);
+    int ws, we;
+    HlSpan *p;
+
+    if (!spans || !count || !cap || !b2w) return;
+    if (endByte <= startByte || kind <= 0) return;
+    ws = b2w[startByte];
+    we = b2w[endByte];
+    if (we <= ws) return;
+
+    if (*count > 0) {
+        HlSpan *last = &(*spans)[*count - 1];
+        if (last->end == ws && last->kind == (unsigned char)kind) {
+            last->end = we;
+            return;
+        }
+    }
+    if (*count >= *cap) {
+        int newCap = *cap > 0 ? *cap * 2 : HL_INITIAL_SPANS;
+        HlSpan *grown = (HlSpan *)realloc(*spans,
+                                          (size_t)newCap * sizeof(HlSpan));
+        if (!grown) return;
+        *spans = grown;
+        *cap = newCap;
+    }
+    p = &(*spans)[*count];
+    p->start = ws;
+    p->end = we;
+    p->kind = (unsigned char)kind;
+    ++(*count);
+}
+
+/* Tokenize markup into spans. `n` is the document byte length so the scanner
+   never rescans the file with strlen for every tag. */
+static int ScanMarkup(const char *text, int n, int i, HlSpan **spans,
+                      int *count, int *cap, const int *b2w)
+{
     int start = i;
 
     if (StartsText(text, i, "<!--")) {
         i += 4;
         while (i < n && !StartsText(text, i, "-->")) ++i;
         if (i < n) i += 3;
-        ColorRange(edit, start, i, TokenColor(1, dark));
+        AddSpan(spans, count, cap, start, i, 1, b2w);
         return i;
     }
 
-    if (text[i + 1] == '!' || text[i + 1] == '?') {
+    if (i + 1 < n && (text[i + 1] == '!' || text[i + 1] == '?')) {
         ++i;
         while (i < n && text[i] != '>') ++i;
         if (i < n) ++i;
-        ColorRange(edit, start, i, TokenColor(6, dark));
+        AddSpan(spans, count, cap, start, i, 6, b2w);
         return i;
     }
 
     ++i; /* '<' */
-    if (text[i] == '/') ++i;
-    if (IsWordChar(text[i], TRUE)) {
+    if (i < n && text[i] == '/') ++i;
+    if (i < n && IsWordChar(text[i], TRUE)) {
         int ws = i;
         while (i < n && IsWordChar(text[i], FALSE)) ++i;
-        ColorRange(edit, ws, i, TokenColor(7, dark));
+        AddSpan(spans, count, cap, ws, i, 7, b2w);
     }
 
     while (i < n && text[i] != '>') {
@@ -465,19 +591,330 @@ static int ScanMarkup(const char *text, int i, HWND edit, BOOL dark)
                 ++i;
             }
             if (i < n) ++i;
-            ColorRange(edit, ss, i, TokenColor(2, dark));
+            AddSpan(spans, count, cap, ss, i, 2, b2w);
             continue;
         }
         if (IsWordChar(text[i], TRUE)) {
             int ss = i;
             while (i < n && IsWordChar(text[i], FALSE)) ++i;
-            ColorRange(edit, ss, i, TokenColor(8, dark));
+            AddSpan(spans, count, cap, ss, i, 8, b2w);
             continue;
         }
         ++i;
     }
     if (i < n) ++i;
     return i;
+}
+
+static void BuildHighlightSpans(const char *text, int n, const char *lang,
+                                const int *b2w, HlSpan **outSpans,
+                                int *outCount, int *outCap)
+{
+    int i = 0;
+    BOOL lineStart = TRUE;
+
+    while (i < n) {
+        char c = text[i];
+
+        if (lineStart && g_syntax.preprocessor &&
+            c == g_syntax.preprocessor) {
+            int s = i;
+            while (i < n && text[i] != '\n') ++i;
+            AddSpan(outSpans, outCount, outCap, s, i, 6, b2w);
+            lineStart = FALSE;
+            continue;
+        }
+
+        if (g_syntax.markup && c == '<') {
+            i = ScanMarkup(text, n, i, outSpans, outCount, outCap, b2w);
+            lineStart = FALSE;
+            continue;
+        }
+
+        if (g_syntax.blockStart[0] &&
+            StartsText(text, i, g_syntax.blockStart)) {
+            int s = i;
+            i += (int)strlen(g_syntax.blockStart);
+            while (i < n && !StartsText(text, i, g_syntax.blockEnd)) ++i;
+            if (i < n) i += (int)strlen(g_syntax.blockEnd);
+            AddSpan(outSpans, outCount, outCap, s, i, 1, b2w);
+            lineStart = FALSE;
+            continue;
+        }
+
+        if (g_syntax.lineComment[0] &&
+            StartsText(text, i, g_syntax.lineComment)) {
+            int s = i;
+            while (i < n && text[i] != '\n') ++i;
+            AddSpan(outSpans, outCount, outCap, s, i, 1, b2w);
+            lineStart = FALSE;
+            continue;
+        }
+
+        if ((g_syntax.stringQuote[0] && c == g_syntax.stringQuote[0]) ||
+            (g_syntax.charQuote[0] && c == g_syntax.charQuote[0])) {
+            char q = c;
+            int s = i;
+            BOOL triple = FALSE;
+
+            if ((q == '"' || q == '\'') && i + 2 < n &&
+                text[i + 1] == q && text[i + 2] == q &&
+                lstrcmpiA(lang, "python") == 0) {
+                triple = TRUE;
+                i += 3;
+                while (i + 2 < n && !(text[i] == q && text[i + 1] == q &&
+                                      text[i + 2] == q)) {
+                    if (text[i] == '\\' && i + 1 < n) ++i;
+                    ++i;
+                }
+                if (i + 2 < n) i += 3;
+                else i = n;
+            } else {
+                ++i;
+                while (i < n && text[i] != q) {
+                    if (text[i] == '\\' && i + 1 < n) ++i;
+                    if (text[i] == '\n') break;
+                    ++i;
+                }
+                if (i < n && text[i] == q) ++i;
+            }
+            (void)triple;
+            AddSpan(outSpans, outCount, outCap, s, i, 2, b2w);
+            lineStart = FALSE;
+            continue;
+        }
+
+        if (IsWordChar(c, TRUE)) {
+            int s = i, kind = 0, wlen;
+            while (i < n && IsWordChar(text[i], FALSE)) ++i;
+            wlen = i - s;
+            if (FindWordHashed(g_syntax.keywords, g_syntax.kwHash,
+                               text, s, wlen) >= 0)
+                kind = 3;
+            else if (FindWordHashed(g_syntax.types, g_syntax.tyHash,
+                                    text, s, wlen) >= 0)
+                kind = 4;
+            if (kind)
+                AddSpan(outSpans, outCount, outCap, s, i, kind, b2w);
+            lineStart = FALSE;
+            continue;
+        }
+
+        if (c >= '0' && c <= '9') {
+            int s = i;
+            while (i < n && ((text[i] >= '0' && text[i] <= '9') ||
+                             text[i] == '.' || text[i] == 'x' ||
+                             text[i] == 'X' ||
+                             (text[i] >= 'a' && text[i] <= 'f') ||
+                             (text[i] >= 'A' && text[i] <= 'F'))) {
+                ++i;
+            }
+            AddSpan(outSpans, outCount, outCap, s, i, 5, b2w);
+            lineStart = FALSE;
+            continue;
+        }
+
+        if (c == '\n') lineStart = TRUE;
+        else if (c != ' ' && c != '\t' && c != '\r') lineStart = FALSE;
+        ++i;
+    }
+}
+
+static void ClearSpans(void)
+{
+    free(g_hl.spans);
+    g_hl.spans = NULL;
+    g_hl.spanCount = 0;
+    g_hl.spanCap = 0;
+}
+
+static void FreeCache(void)
+{
+    ClearSpans();
+    ZeroMemory(&g_hl, sizeof(g_hl));
+}
+
+void Highlight_Invalidate(HWND edit)
+{
+    if (edit && g_hl.edit == edit)
+        FreeCache();
+}
+
+static void BuildCache(HWND edit, const char *path, BOOL darkMode)
+{
+    const char *lang;
+    LONG textLen;
+    BOOL hasSyntax;
+
+    if (g_hl.edit == edit) {
+        ClearSpans();
+    } else {
+        FreeCache();
+    }
+    g_hl.edit = edit;
+    g_hl.dark = darkMode;
+    g_hl.valid = FALSE;
+    g_hl.paintedStart = 0;
+    g_hl.paintedEnd = 0;
+
+    lang = LanguageForPath(path);
+    lstrcpynA(g_hl.lang, lang, sizeof(g_hl.lang));
+
+    textLen = (LONG)SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0);
+    hasSyntax = lang[0] && LoadSyntax(lang);
+    if (!hasSyntax || textLen <= 0 || textLen > MAX_HIGHLIGHT_CHARS) {
+        g_hl.valid = TRUE;
+        return;
+    }
+
+    {
+        char *text = GetEditorTextUtf8(edit);
+        int len, *b2w;
+        if (!text) {
+            g_hl.valid = TRUE;
+            return;
+        }
+        len = (int)strlen(text);
+        if (len <= 0 || len > MAX_HIGHLIGHT_CHARS) {
+            free(text);
+            g_hl.valid = TRUE;
+            return;
+        }
+        b2w = BuildUtf8WideMap(text, len);
+        if (b2w) {
+            BuildHighlightSpans(text, len, lang, b2w,
+                                &g_hl.spans, &g_hl.spanCount, &g_hl.spanCap);
+            free(b2w);
+        }
+        free(text);
+    }
+    g_hl.valid = TRUE;
+}
+
+static BOOL GetVisibleHighlightRange(HWND edit, int textLen,
+                                     int *outStart, int *outEnd)
+{
+    int firstLine, lineCount, clientHeight, lineHeight, visibleLines;
+    int startLine, endLine, s, e;
+    RECT rc;
+    HFONT hf, oldFont;
+    HDC dc;
+    TEXTMETRICA tm;
+
+    if (!edit || !IsWindow(edit) || textLen <= 0) return FALSE;
+    firstLine = (int)SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    if (firstLine < 0) firstLine = 0;
+    lineCount = (int)SendMessageW(edit, EM_GETLINECOUNT, 0, 0);
+    if (lineCount < 1) lineCount = 1;
+
+    if (!GetClientRect(edit, &rc)) return FALSE;
+    clientHeight = (int)(rc.bottom - rc.top);
+    if (clientHeight < 1) clientHeight = 1;
+
+    lineHeight = 16;
+    hf = (HFONT)SendMessageW(edit, WM_GETFONT, 0, 0);
+    dc = GetDC(edit);
+    if (dc) {
+        oldFont = (HFONT)SelectObject(dc, hf ? hf : GetStockObject(SYSTEM_FONT));
+        if (GetTextMetricsA(dc, &tm)) {
+            lineHeight = (int)(tm.tmHeight + tm.tmExternalLeading);
+            if (lineHeight < 8) lineHeight = 16;
+        }
+        if (oldFont) SelectObject(dc, oldFont);
+        ReleaseDC(edit, dc);
+    }
+
+    visibleLines = clientHeight / lineHeight + 2;
+    if (visibleLines < 4) visibleLines = 4;
+
+    startLine = firstLine - HL_VIEW_PAD_LINES;
+    if (startLine < 0) startLine = 0;
+    endLine = firstLine + visibleLines + HL_VIEW_PAD_LINES;
+    if (endLine >= lineCount) endLine = lineCount - 1;
+
+    if (startLine <= 0) {
+        s = 0;
+    } else {
+        s = (int)SendMessageW(edit, EM_LINEINDEX, (WPARAM)startLine, 0);
+        if (s < 0) s = 0;
+    }
+    if (endLine >= lineCount - 1) {
+        e = textLen;
+    } else {
+        e = (int)SendMessageW(edit, EM_LINEINDEX, (WPARAM)(endLine + 1), 0);
+        if (e < 0 || e > textLen) e = textLen;
+    }
+    if (e <= s) return FALSE;
+    *outStart = s;
+    *outEnd = e;
+    return TRUE;
+}
+
+static void ApplyHighlightRange(HWND edit, int viewStart, int viewEnd,
+                                COLORREF baseFg, BOOL darkMode)
+{
+    DWORD selStart = 0, selEnd = 0;
+    POINTL scrollPos;
+    BOOL haveScroll = FALSE;
+    BOOL wasModified;
+    int firstLine, nowLine, lo, hi, firstSpan, k;
+
+    if (viewEnd <= viewStart) return;
+
+    /* EM_SETCHARFORMAT sets RichEdit's modify flag even though no text is
+       changed. Preserve the real dirty state so scrolling/highlighting never
+       marks the document as modified or triggers a history snapshot. */
+    wasModified = (BOOL)SendMessageW(edit, EM_GETMODIFY, 0, 0);
+    SendMessageW(edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+    firstLine = (int)SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    ZeroMemory(&scrollPos, sizeof(scrollPos));
+    haveScroll = SendMessageW(edit, EM_GETSCROLLPOS, 0,
+                              (LPARAM)&scrollPos) != 0;
+
+    SendMessageW(edit, EM_HIDESELECTION, TRUE, 0);
+    SendMessageW(edit, WM_SETREDRAW, FALSE, 0);
+
+    /* Reset the viewport to the base foreground first, then color the tokens
+       that intersect it. Offscreen text stays untouched until it is scrolled
+       into view. */
+    ColorRangeWide(edit, viewStart, viewEnd, baseFg);
+
+    lo = 0;
+    hi = g_hl.spanCount - 1;
+    firstSpan = g_hl.spanCount;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (g_hl.spans[mid].end > viewStart) {
+            firstSpan = mid;
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    for (k = firstSpan; k < g_hl.spanCount; ++k) {
+        HlSpan *sp = &g_hl.spans[k];
+        int s, e;
+        if (sp->start >= viewEnd) break;
+        s = sp->start > viewStart ? sp->start : viewStart;
+        e = sp->end < viewEnd ? sp->end : viewEnd;
+        if (e > s)
+            ColorRangeWide(edit, s, e, TokenColor((int)sp->kind, darkMode));
+    }
+
+    SendMessageW(edit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
+    if (haveScroll) {
+        SendMessageW(edit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollPos);
+    } else if (firstLine >= 0) {
+        nowLine = (int)SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+        if (nowLine != firstLine)
+            SendMessageW(edit, EM_LINESCROLL, 0,
+                         (LPARAM)(firstLine - nowLine));
+    }
+
+    SendMessageW(edit, EM_SETMODIFY, (WPARAM)wasModified, 0);
+    SendMessageW(edit, WM_SETREDRAW, TRUE, 0);
+    SendMessageW(edit, EM_HIDESELECTION, FALSE, 0);
+    InvalidateRect(edit, NULL, FALSE);
 }
 
 BOOL Highlight_IsCodePath(const char *path)
@@ -487,24 +924,16 @@ BOOL Highlight_IsCodePath(const char *path)
 
 void Highlight_Apply(HWND edit, const char *path, BOOL darkMode)
 {
-    const char *lang;
-    char *text;
-    int len, i;
     LONG textLen;
-    DWORD selStart = 0, selEnd = 0;
-    int firstLine = 0;
     JCharFormatW cf;
     COLORREF bg, fg;
-    BOOL hasSyntax;
-    BOOL skipAllFormat;
+    int viewStart = 0, viewEnd = 0;
+    BOOL wasModified;
 
     if (!edit || !IsWindow(edit)) return;
 
-    lang = LanguageForPath(path);
-    hasSyntax = lang[0] && LoadSyntax(lang);
+    wasModified = (BOOL)SendMessageW(edit, EM_GETMODIFY, 0, 0);
     textLen = (LONG)SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0);
-    skipAllFormat = (textLen > 4000000L);
-
     bg = darkMode ? RGB(30, 30, 30) : RGB(255, 255, 255);
     fg = TokenColor(0, darkMode);
     SendMessageW(edit, EM_SETBKGNDCOLOR, 0, (LPARAM)bg);
@@ -513,153 +942,53 @@ void Highlight_Apply(HWND edit, const char *path, BOOL darkMode)
     cf.cbSize = sizeof(cf);
     cf.dwMask = CFM_COLOR;
     cf.crTextColor = fg;
-    if (!skipAllFormat) {
-        SendMessageW(edit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
-    }
+    SendMessageW(edit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
     /* Keep caret/typing formatting consistent after a theme switch. */
     SendMessageW(edit, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
 
-    if (!hasSyntax || textLen > MAX_HIGHLIGHT_CHARS) {
+    BuildCache(edit, path, darkMode);
+    if (!g_hl.valid || g_hl.spanCount <= 0 ||
+        textLen <= 0 || textLen > MAX_HIGHLIGHT_CHARS) {
+        SendMessageW(edit, EM_SETMODIFY, (WPARAM)wasModified, 0);
         InvalidateRect(edit, NULL, TRUE);
         return;
     }
 
-    text = GetEditorTextUtf8(edit);
-    if (!text) return;
-    len = (int)strlen(text);
-    if (len <= 0 || len > MAX_HIGHLIGHT_CHARS) {
-        free(text);
+    if (GetVisibleHighlightRange(edit, (int)textLen, &viewStart, &viewEnd)) {
+        ApplyHighlightRange(edit, viewStart, viewEnd, fg, darkMode);
+        g_hl.paintedStart = viewStart;
+        g_hl.paintedEnd = viewEnd;
+    }
+    SendMessageW(edit, EM_SETMODIFY, (WPARAM)wasModified, 0);
+}
+
+void Highlight_Viewport(HWND edit, const char *path, BOOL darkMode)
+{
+    const char *lang;
+    LONG textLen;
+    int viewStart = 0, viewEnd = 0;
+
+    if (!edit || !IsWindow(edit)) return;
+    lang = LanguageForPath(path);
+
+    if (!g_hl.valid || g_hl.edit != edit || g_hl.dark != darkMode ||
+        lstrcmpiA(g_hl.lang, lang) != 0) {
+        Highlight_Apply(edit, path, darkMode);
         return;
     }
+    if (g_hl.spanCount <= 0) return;
 
-    g_b2w = BuildUtf8WideMap(text, len);
-    if (!g_b2w) {
-        free(text);
+    textLen = (LONG)SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0);
+    if (textLen <= 0 || textLen > MAX_HIGHLIGHT_CHARS) return;
+    if (!GetVisibleHighlightRange(edit, (int)textLen, &viewStart, &viewEnd))
         return;
-    }
+    if (viewStart >= g_hl.paintedStart && viewEnd <= g_hl.paintedEnd)
+        return;
 
-    SendMessageW(edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
-    firstLine = (int)SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
-    SendMessageW(edit, WM_SETREDRAW, FALSE, 0);
-
-    i = 0;
-    {
-        BOOL lineStart = TRUE;
-        int n = len;
-        while (i < n) {
-            char c = text[i];
-
-            if (lineStart && g_syntax.preprocessor &&
-                c == g_syntax.preprocessor) {
-                int s = i;
-                while (i < n && text[i] != '\n') ++i;
-                ColorRange(edit, s, i, TokenColor(6, darkMode));
-                lineStart = FALSE;
-                continue;
-            }
-
-            if (g_syntax.markup && c == '<') {
-                i = ScanMarkup(text, i, edit, darkMode);
-                lineStart = FALSE;
-                continue;
-            }
-
-            if (g_syntax.blockStart[0] &&
-                StartsText(text, i, g_syntax.blockStart)) {
-                int s = i;
-                i += (int)strlen(g_syntax.blockStart);
-                while (i < n && !StartsText(text, i, g_syntax.blockEnd)) ++i;
-                if (i < n) i += (int)strlen(g_syntax.blockEnd);
-                ColorRange(edit, s, i, TokenColor(1, darkMode));
-                lineStart = FALSE;
-                continue;
-            }
-
-            if (g_syntax.lineComment[0] &&
-                StartsText(text, i, g_syntax.lineComment)) {
-                int s = i;
-                while (i < n && text[i] != '\n') ++i;
-                ColorRange(edit, s, i, TokenColor(1, darkMode));
-                lineStart = FALSE;
-                continue;
-            }
-
-            if ((g_syntax.stringQuote[0] && c == g_syntax.stringQuote[0]) ||
-                (g_syntax.charQuote[0] && c == g_syntax.charQuote[0])) {
-                char q = c;
-                int s = i;
-                BOOL triple = FALSE;
-
-                if ((q == '"' || q == '\'') && i + 2 < n &&
-                    text[i + 1] == q && text[i + 2] == q &&
-                    lstrcmpiA(lang, "python") == 0) {
-                    triple = TRUE;
-                    i += 3;
-                    while (i < n && !(text[i] == q && text[i + 1] == q &&
-                                      text[i + 2] == q)) {
-                        if (text[i] == '\\' && i + 1 < n) ++i;
-                        ++i;
-                    }
-                    if (i < n) i += 3;
-                } else {
-                    ++i;
-                    while (i < n && text[i] != q) {
-                        if (text[i] == '\\' && i + 1 < n) ++i;
-                        if (text[i] == '\n') break;
-                        ++i;
-                    }
-                    if (i < n && text[i] == q) ++i;
-                }
-                (void)triple;
-                ColorRange(edit, s, i, TokenColor(2, darkMode));
-                lineStart = FALSE;
-                continue;
-            }
-
-            if (IsWordChar(c, TRUE)) {
-                int s = i, kind = 0, wlen;
-                while (i < n && IsWordChar(text[i], FALSE)) ++i;
-                wlen = i - s;
-                if (FindWord(g_syntax.keywords, g_syntax.keywordCount,
-                             text, s, wlen) >= 0)
-                    kind = 3;
-                else if (FindWord(g_syntax.types, g_syntax.typeCount,
-                                  text, s, wlen) >= 0)
-                    kind = 4;
-                if (kind)
-                    ColorRange(edit, s, i, TokenColor(kind, darkMode));
-                lineStart = FALSE;
-                continue;
-            }
-
-            if (c >= '0' && c <= '9') {
-                int s = i;
-                while (i < n && ((text[i] >= '0' && text[i] <= '9') ||
-                                 text[i] == '.' || text[i] == 'x' ||
-                                 text[i] == 'X' ||
-                                 (text[i] >= 'a' && text[i] <= 'f') ||
-                                 (text[i] >= 'A' && text[i] <= 'F'))) {
-                    ++i;
-                }
-                ColorRange(edit, s, i, TokenColor(5, darkMode));
-                lineStart = FALSE;
-                continue;
-            }
-
-            if (c == '\n') lineStart = TRUE;
-            else if (c != ' ' && c != '\t' && c != '\r') lineStart = FALSE;
-            ++i;
-        }
-    }
-
-    SendMessageW(edit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
-    SendMessageW(edit, EM_LINESCROLL, 0,
-                 (LPARAM)(firstLine -
-                          (int)SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0)));
-    SendMessageW(edit, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(edit, NULL, TRUE);
-    g_b2w = NULL;
-    free(text);
+    ApplyHighlightRange(edit, viewStart, viewEnd,
+                        TokenColor(0, darkMode), darkMode);
+    g_hl.paintedStart = viewStart;
+    g_hl.paintedEnd = viewEnd;
 }
 
 void Highlight_Init(const char *exeDir)
@@ -667,6 +996,7 @@ void Highlight_Init(const char *exeDir)
     g_exeDir[0] = '\0';
     g_loadedLang[0] = '\0';
     ResetSyntax(&g_syntax);
+    FreeCache();
     if (exeDir)
         lstrcpynA(g_exeDir, exeDir, sizeof(g_exeDir));
 }
