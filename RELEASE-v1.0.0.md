@@ -8,6 +8,8 @@ It is designed for users who want a compact editor that starts quickly, keeps al
 
 ### Editing and file handling
 
+- Double-clicking empty space in the tab strip creates a new untitled document.
+- Live syntax highlighting for code files while typing, with consistent font and style for newly entered text and full Chinese IME composition support; plain text files remain unhighlighted.
 - Multi-tab editing with save-state, encoding, line-ending, cursor, character-count, file-type, and status information.
 - UTF-8, UTF-8 BOM, ANSI, and UTF-16 LE support.
 - CRLF, LF, and CR line endings.
@@ -52,6 +54,10 @@ It is designed for users who want a compact editor that starts quickly, keeps al
 - External formatter integration for clang-format, Black, gofmt, and rustfmt.
 - Lightweight Git actions for common clone, status, pull/update, and checkout operations.
 - Git clone destination picker with directory creation and automatic terminal directory synchronization.
+- Resizable directory tree sidebar toggled from the right-side menu-bar icon: starts at the current document folder, single-click opens files, auto-refreshes and locates the active tab, offers an up-one-level control and `Alt+Up`, and hides the internal `cache` directory.
+- Drag-and-drop integration between the tree and output panel: dropping a folder switches the terminal working directory when idle, while dropping a file appends its full path to the command line.
+- Clear behaves like `cls` when idle and discards only prior output while a program is running; Stop reports termination and returns to a clean prompt.
+- Git and tool commands execute directly in the terminal's current working directory without injecting a `cd` prefix.
 
 ### Interface and personalization
 

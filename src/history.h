@@ -19,7 +19,6 @@ typedef struct {
 } JVersionInfo;
 
 void HistInit(const char *cacheDir);
-void HistReset(void);
 
 BOOL HistHashData(const unsigned char *data, DWORD size, char out[JHASH_LEN + 1]);
 

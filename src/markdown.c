@@ -358,7 +358,6 @@ static char *BuildRtf(const char *text, BOOL dark)
     int wideLen;
     wchar_t *wide;
     wchar_t *copy;
-    wchar_t *line;
     RtfBuf b;
     BOOL inCode = FALSE;
 

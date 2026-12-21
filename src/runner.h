@@ -26,9 +26,11 @@ void RunnerPump(JRunner *runner, HWND outputTerminal);
 void RunnerWriteInput(JRunner *runner, const char *text);
 void RunnerWriteRaw(JRunner *runner, const void *data, int len);
 void RunnerResize(JRunner *runner, int cols, int rows);
+void RunnerInterrupt(JRunner *runner);
 void RunnerStop(JRunner *runner);
 BOOL RunnerIsRunning(const JRunner *runner);
 BOOL RunnerIsPty(const JRunner *runner);
+BOOL RunnerHasActiveChild(const JRunner *runner);
 
 #ifdef __cplusplus
 }

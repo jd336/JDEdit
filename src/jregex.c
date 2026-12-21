@@ -48,9 +48,7 @@ struct JRegex {
     int classLen, classCap;
     void **allocs;
     int allocLen, allocCap;
-    int groupCount;
     int caseSensitive;
-    int lastSlots[2 * JREGEX_MAX_GROUPS];
 };
 
 typedef struct {
@@ -589,12 +587,7 @@ JRegex *JRegex_Compile(const WCHAR *pattern, int caseSensitive,
     if (!pattern) pattern = L"";
     rx = (JRegex *)calloc(1, sizeof(JRegex));
     if (!rx) return NULL;
-    rx->groupCount = 0;
     rx->caseSensitive = caseSensitive ? 1 : 0;
-    {
-        int i;
-        for (i = 0; i < 2 * JREGEX_MAX_GROUPS; ++i) rx->lastSlots[i] = -1;
-    }
 
     ZeroMemory(&parser, sizeof(parser));
     parser.rx = rx;
@@ -613,7 +606,6 @@ JRegex *JRegex_Compile(const WCHAR *pattern, int caseSensitive,
         JRegex_Free(rx);
         return NULL;
     }
-    rx->groupCount = parser.nextGroup;
     if (!CompileNode(rx, root) || Emit(rx, OP_MATCH, 0, 0, 0, 0) < 0) {
         if (err && errSize > 0) lstrcpynA(err, "Pattern too complex", errSize);
         JRegex_Free(rx);
@@ -649,23 +641,6 @@ void JRegex_Free(JRegex *rx)
     free(rx->classes);
     free(rx->code);
     free(rx);
-}
-
-int JRegex_GroupCount(const JRegex *rx)
-{
-    return rx ? rx->groupCount : 0;
-}
-
-int JRegex_GroupStart(const JRegex *rx, int group)
-{
-    if (!rx || group < 0 || group >= rx->groupCount) return -1;
-    return rx->lastSlots[2 * group];
-}
-
-int JRegex_GroupEnd(const JRegex *rx, int group)
-{
-    if (!rx || group < 0 || group >= rx->groupCount) return -1;
-    return rx->lastSlots[2 * group + 1];
 }
 
 static int ClassMatches(const JClass *c, WCHAR ch, int caseSensitive)
@@ -782,7 +757,6 @@ static int VmTry(JRegex *rx, const WCHAR *text, int textLen, int startPos,
             case OP_MATCH:
                 slots[0] = startPos;
                 slots[1] = pos;
-                memcpy(rx->lastSlots, slots, sizeof(slots));
                 *outEnd = pos;
                 free(stack);
                 return 1;

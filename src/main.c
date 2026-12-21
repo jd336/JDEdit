@@ -62,9 +62,9 @@ static void DrawTextUtf8(HDC dc, const char *text, int len, RECT *rc, UINT flags
 #include "history.h"
 #include "highlight.h"
 #include "menuskin.h"
-#include "icon_data.h"
 #include "jregex.h"
 #include "jsonfmt.h"
+#include "explorer.h"
 
 static WCHAR *Utf8ToWideAlloc(const char *text, int len)
 {
@@ -311,6 +311,7 @@ static BOOL g_findStale = FALSE;
 #define IDC_PREVIEW 1001
 #define IDC_OUT_EDIT 1002
 #define IDC_OUT_INPUT 1003
+#define IDC_EXPLORER 1004
 #define IDC_STATUS1 1010
 #define IDC_STATUS2 1011
 #define IDC_STATUS3 1012
@@ -333,7 +334,6 @@ static BOOL g_findStale = FALSE;
 #define ID_FILE_SAVE_AS 2004
 #define ID_FILE_CLOSE 2005
 #define ID_FILE_EXIT 2006
-#define ID_FILE_NEW_MD 2007
 
 #define ID_EDIT_UNDO 2201
 #define ID_EDIT_REDO 2202
@@ -348,6 +348,7 @@ static BOOL g_findStale = FALSE;
 #define ID_FIND_NEXT 2211
 #define ID_FIND_PREV 2212
 #define ID_EDIT_FONT 2213
+#define ID_FILE_NEW_QUICK 2214
 #ifndef EM_SETTARGETDEVICE
 #define EM_SETTARGETDEVICE (WM_USER + 72)
 #endif
@@ -372,6 +373,10 @@ static BOOL g_findStale = FALSE;
 #define ID_CACHE_CLEAR 2602
 #define ID_VIEW_DARK 2603
 #define ID_VIEW_CONTEXT_MENU 2604
+#define ID_VIEW_EXPLORER 2605
+#define EXPLORER_SPLIT_W 5
+#define EXPLORER_MIN_W 140
+#define EXPLORER_DEFAULT_W 240
 #define ID_RECENT_BASE 3200
 #define RECENT_MAX 10
 #define ID_LANG_BASE 3000
@@ -401,7 +406,18 @@ static BOOL g_findStale = FALSE;
 #define IDC_PROMPT_EDIT 6210
 #define IDC_PROMPT_OK 6211
 #define IDC_PROMPT_CANCEL 6212
+#define IDC_NEW_NAME 6420
+#define IDC_NEW_TYPE 6421
+#define IDC_NEW_ERR 6422
+#define ID_NEW_TYPE_BASE 6500
 #define IDC_TAB_CLOSE_BASE 6300
+
+#ifndef EN_SETFOCUS
+#define EN_SETFOCUS 0x0100
+#endif
+#ifndef EN_KILLFOCUS
+#define EN_KILLFOCUS 0x0200
+#endif
 
 #ifndef SS_LEFTNOWORDWRAP
 #define SS_LEFTNOWORDWRAP 0x0000000CL
@@ -492,7 +508,22 @@ typedef struct {
     int historyPos;
     MemVersion *memVersions;
     int memVersionCount;
+    BOOL autoName;
 } Doc;
+
+/* A new document keeps its chosen file name in `name` until it is saved.
+   All type-sensitive features (highlighting, wrap mode, Markdown preview,
+   status bar) must therefore use the file name when `path` is still empty. */
+static const char *DocSourceName(const Doc *d)
+{
+    if (!d) return "";
+    return d->path[0] ? d->path : d->name;
+}
+
+static BOOL DocIsMarkdown(const Doc *d)
+{
+    return d && (d->markdownMode || MDIsMarkdownPath(DocSourceName(d)));
+}
 
 static HINSTANCE g_hInst;
 static HWND g_hMain, g_hTab, g_hPreview;
@@ -503,6 +534,15 @@ static BOOL g_normalWindowRectValid;
 static HWND g_status[4];
 static HWND g_outEdit, g_outTitle;
 static HWND g_btnStop, g_btnClearOut, g_btnCloseOut;
+static HWND g_hExplorer, g_hExplorerSplit, g_hExplorerTip;
+static BOOL g_explorerVisible;
+static BOOL g_explorerLocatedOnce;
+static int g_explorerWidth = EXPLORER_DEFAULT_W;
+static BOOL g_explorerIconHot;
+static BOOL g_explorerIconPressed;
+static BOOL g_draggingExplorerSplit;
+static int g_splitDragOffset;
+static BOOL g_splitClassRegistered;
 static HWND g_tabClose[MAX_DOCS];
 static HBRUSH g_consoleBrush;
 static HBRUSH g_editorBrush;
@@ -643,6 +683,11 @@ static void ApplyContextMenuRegistration(BOOL enable);
 static DWORD EditorSignature(HWND edit);
 static BOOL PromptText(const char *title, const char *label,
                        char *buffer, int bufferSize);
+static void ToggleExplorer(void);
+static void ExplorerLocateActive(void);
+static void UpdateExplorerChrome(void);
+static void UpdateExplorerTooltipRect(void);
+static void PaintMenuBarTrailing(HWND hwnd);
 
 static const char *Tr(const char *key, const char *fallback)
 {
@@ -1092,6 +1137,31 @@ static const char *ToolPath(const char *key)
     return key;
 }
 
+/* Format a tool name for use in a cmd.exe command line. Full paths are
+   quoted only when needed; a bare default such as "git.exe" is emitted as
+   plain "git" so cmd's normal PATH lookup is used without visual clutter. */
+static void ToolCommandToken(const char *key, char *out, DWORD size)
+{
+    const char *p = ToolPath(key);
+    DWORD n;
+
+    if (!out || size == 0) return;
+    out[0] = '\0';
+    if (!p || !p[0]) return;
+    if (strchr(p, '\\') || strchr(p, '/')) {
+        JQuoteIfNeeded(out, size, p);
+        return;
+    }
+    lstrcpynA(out, p, (int)size);
+    n = lstrlenA(out);
+    if (n > 4 &&
+        (lstrcmpiA(out + n - 4, ".exe") == 0 ||
+         lstrcmpiA(out + n - 4, ".cmd") == 0 ||
+         lstrcmpiA(out + n - 4, ".bat") == 0)) {
+        out[n - 4] = '\0';
+    }
+}
+
 static BOOL ToolAvailable(const char *key)
 {
     const char *path = ToolPath(key);
@@ -1164,6 +1234,10 @@ static void LoadTools(void)
     g_wordWrap = IniInt("Editor", "WordWrap", 1) != 0;
     g_darkMode = IniInt("View", "DarkMode", 0) != 0;
     g_contextMenu = IniInt("Integration", "ContextMenu", 0) != 0;
+    g_explorerVisible = IniInt("Explorer", "Visible", 0) != 0;
+    g_explorerWidth = IniInt("Explorer", "Width", EXPLORER_DEFAULT_W);
+    if (g_explorerWidth < EXPLORER_MIN_W) g_explorerWidth = EXPLORER_MIN_W;
+    if (g_explorerWidth > 800) g_explorerWidth = 800;
 }
 
 static Doc *ActiveDoc(void)
@@ -1197,14 +1271,91 @@ static void ApplyEditorHighlightView(HWND edit, const char *path, BOOL dark)
     g_suppressEditorChange = FALSE;
 }
 
+static void ApplyEditorHighlightRefresh(HWND edit, const char *path, BOOL dark)
+{
+    if (!edit) return;
+    g_suppressEditorChange = TRUE;
+    Highlight_Refresh(edit, path, dark);
+    g_suppressEditorChange = FALSE;
+}
+
 static void ScheduleViewportHighlight(void)
 {
     if (g_hMain) SetTimer(g_hMain, 5, 35, NULL);
 }
 
+static BOOL g_editHighlightPending = FALSE;
+/* Tick of the most recent IME composition message; guards the short window
+   between WM_IME_STARTCOMPOSITION and the first composition string. */
+static BOOL g_imeActive = FALSE;
+static DWORD g_imeMsgTick = 0;
+
+typedef HANDLE (WINAPI *JdImmGetContextFn)(HWND);
+typedef BOOL (WINAPI *JdImmReleaseContextFn)(HWND, HANDLE);
+typedef LONG (WINAPI *JdImmGetCompositionStringWFn)(HANDLE, DWORD, LPVOID, DWORD);
+
+static BOOL EditorImeHasActiveString(HWND edit)
+{
+    static BOOL resolved = FALSE;
+    static JdImmGetContextFn pGet;
+    static JdImmReleaseContextFn pRelease;
+    static JdImmGetCompositionStringWFn pGetString;
+
+    if (!edit || !IsWindow(edit)) return FALSE;
+    if (!resolved) {
+        HMODULE imm = LoadLibraryA("imm32.dll");
+        resolved = TRUE;
+        if (imm) {
+            pGet = (JdImmGetContextFn)(void *)GetProcAddress(imm, "ImmGetContext");
+            pRelease = (JdImmReleaseContextFn)(void *)GetProcAddress(
+                imm, "ImmReleaseContext");
+            pGetString = (JdImmGetCompositionStringWFn)(void *)GetProcAddress(
+                imm, "ImmGetCompositionStringW");
+        }
+    }
+    if (pGet && pRelease && pGetString) {
+        HANDLE himc = pGet(edit);
+        if (himc) {
+            /* GCS_COMPSTR: an IME composition is still in progress. */
+            LONG len = pGetString(himc, 0x0008, NULL, 0);
+            pRelease(edit, himc);
+            if (len > 0) return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL EditorImeComposing(HWND edit)
+{
+    if (EditorImeHasActiveString(edit)) return TRUE;
+    if (g_imeActive && g_imeMsgTick &&
+        (DWORD)(GetTickCount() - g_imeMsgTick) < 1500)
+        return TRUE;
+    return FALSE;
+}
+
+static void CancelPendingEditHighlight(void)
+{
+    if (g_editHighlightPending) {
+        if (g_hMain) KillTimer(g_hMain, 4);
+        g_editHighlightPending = FALSE;
+    }
+}
+
 static void ScheduleEditHighlight(void)
 {
-    if (g_hMain) SetTimer(g_hMain, 4, 120, NULL);
+    Doc *d = ActiveDoc();
+    /* Live syntax highlighting is only needed for recognised code files;
+       plain/unknown text files skip the per-keystroke timer entirely. */
+    if (!d || !d->edit || d->largeMode ||
+        !Highlight_IsCodePath(DocSourceName(d)))
+        return;
+    /* Do not call SetTimer repeatedly: on Windows that restarts the countdown,
+       so continuous typing would postpone syntax highlighting indefinitely. */
+    if (g_hMain && !g_editHighlightPending) {
+        g_editHighlightPending = TRUE;
+        SetTimer(g_hMain, 4, 45, NULL);
+    }
 }
 
 static LRESULT CALLBACK EditorSubclassProc(HWND hwnd, UINT msg,
@@ -1216,6 +1367,39 @@ static LRESULT CALLBACK EditorSubclassProc(HWND hwnd, UINT msg,
 
     if (!old) return DefWindowProcW(hwnd, msg, wp, lp);
     result = CallWindowProcW(old, hwnd, msg, wp, lp);
+
+    if (msg == WM_IME_STARTCOMPOSITION) {
+        g_imeActive = TRUE;
+        g_imeMsgTick = GetTickCount();
+    } else if (msg == WM_IME_COMPOSITION) {
+        if (lp & 0x0800) { /* GCS_RESULTSTR: a candidate was committed */
+            if (EditorImeHasActiveString(hwnd)) {
+                g_imeActive = TRUE;
+                g_imeMsgTick = GetTickCount();
+            } else {
+                g_imeActive = FALSE;
+                g_imeMsgTick = 0;
+            }
+            if (idx >= 0 && idx == g_active) {
+                CancelPendingEditHighlight();
+                ScheduleEditHighlight();
+            }
+        }
+        if (lp & 0x0008) { /* GCS_COMPSTR still updating */
+            g_imeActive = TRUE;
+            g_imeMsgTick = GetTickCount();
+        }
+    } else if (msg == WM_IME_ENDCOMPOSITION) {
+        g_imeActive = FALSE;
+        g_imeMsgTick = 0;
+        if (idx >= 0 && idx == g_active) {
+            CancelPendingEditHighlight();
+            ScheduleEditHighlight();
+        }
+    } else if (msg == WM_KILLFOCUS) {
+        g_imeActive = FALSE;
+        g_imeMsgTick = 0;
+    }
 
     if (idx >= 0 && idx == g_active) {
         BOOL scrolled = FALSE;
@@ -1468,7 +1652,6 @@ static void HistParentForHash(Doc *d, const char *hash,
 
 static BOOL HistSnapshotEditor(Doc *d)
 {
-    int len;
     char *text;
     unsigned char *bytes;
     DWORD size;
@@ -1612,7 +1795,7 @@ static void HistRestoreHash(Doc *d, const char *hash)
     d->textLenDirty = TRUE;
     SendMessageW(d->edit, EM_EMPTYUNDOBUFFER, 0, 0);
     d->restoring = FALSE;
-    ApplyEditorHighlight(d->edit, d->path, g_darkMode);
+    ApplyEditorHighlight(d->edit, DocSourceName(d), g_darkMode);
 
     if (normalized) free(normalized);
     if (decoded) free(decoded);
@@ -1684,7 +1867,7 @@ static const char *EolName(int eol)
     return "CRLF";
 }
 
-static void MakeLabel(const Doc *d, char *out, size_t n)
+static void MakeLabel(const Doc *d, char *out)
 {
     if (d->modified) wsprintfA(out, "  *%s   ", d->name);
     else wsprintfA(out, "  %s   ", d->name);
@@ -1695,7 +1878,7 @@ static void RefreshTab(int i)
     TCITEMA ti;
     char label[140];
     if (!g_hTab || i < 0 || i >= g_docCount) return;
-    MakeLabel(&g_docs[i], label, sizeof(label));
+    MakeLabel(&g_docs[i], label);
     ZeroMemory(&ti, sizeof(ti));
     ti.mask = TCIF_TEXT;
     ti.pszText = label;
@@ -1714,8 +1897,7 @@ static void UpdateTitle(void)
 
 static BOOL ActiveIsMarkdown(void)
 {
-    Doc *d = ActiveDoc();
-    return d && (d->markdownMode || MDIsMarkdownPath(d->path));
+    return DocIsMarkdown(ActiveDoc());
 }
 
 static void LayoutTabCloseButtons(void)
@@ -1868,6 +2050,12 @@ static void ApplyTheme(void)
     ApplyMainMenu();
     InvalidateRect(g_hMain, NULL, TRUE);
     if (g_hTab) InvalidateRect(g_hTab, NULL, TRUE);
+    if (g_hExplorer) {
+        ExplorerSetTheme(g_hExplorer, g_darkMode);
+        ApplyControlScrollTheme(g_hExplorer);
+        InvalidateRect(g_hExplorer, NULL, TRUE);
+    }
+    if (g_hExplorerSplit) InvalidateRect(g_hExplorerSplit, NULL, TRUE);
     if (g_outTitle) InvalidateRect(g_outTitle, NULL, TRUE);
     if (g_findVisible) FindThemeChanged();
     if (g_outEdit) {
@@ -1881,7 +2069,8 @@ static void ApplyTheme(void)
             ApplyControlScrollTheme(g_docs[i].edit);
             if (i == g_active) {
                 ApplyEditorWrapState(g_docs[i].edit, DocWrapEnabled(&g_docs[i]));
-                ApplyEditorHighlight(g_docs[i].edit, g_docs[i].path, g_darkMode);
+                ApplyEditorHighlight(g_docs[i].edit, DocSourceName(&g_docs[i]),
+                                     g_darkMode);
                 InvalidateRect(g_docs[i].edit, NULL, TRUE);
                 UpdateWindow(g_docs[i].edit);
             }
@@ -1942,37 +2131,35 @@ static BOOL PathAllowsWrap(const char *path)
 
 static BOOL DocWrapEnabled(const Doc *d)
 {
-    return d != NULL && g_wordWrap && PathAllowsWrap(d->path);
+    return d != NULL && g_wordWrap && PathAllowsWrap(DocSourceName(d));
 }
 
 static void UpdateEditorHorizontalScroll(HWND edit, BOOL horizontalAllowed);
 
 static void ApplyEditorWrapState(HWND edit, BOOL wrap)
 {
-    LONG style;
     BOOL richEdit;
 
     if (!edit || !IsWindow(edit)) return;
     richEdit = lstrcmpA(Highlight_EditorClass(), "EDIT") != 0;
 
-    style = GetWindowLongA(edit, GWL_STYLE);
-    if (wrap) {
-        style &= ~(WS_HSCROLL | ES_AUTOHSCROLL);
-    } else {
-        style |= WS_HSCROLL | ES_AUTOHSCROLL;
+    if (!richEdit) {
+        LONG style = GetWindowLongA(edit, GWL_STYLE);
+        if (wrap)
+            style &= ~(WS_HSCROLL | ES_AUTOHSCROLL);
+        else
+            style |= WS_HSCROLL | ES_AUTOHSCROLL;
+        SetWindowLongA(edit, GWL_STYLE, style);
+        SetWindowPos(edit, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                     SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    } else if (wrap) {
+        ShowScrollBar(edit, SB_HORZ, FALSE);
     }
-    SetWindowLongA(edit, GWL_STYLE, style);
-
-    if (richEdit) {
-        SendMessageW(edit, EM_SETOPTIONS,
-                     wrap ? ECOOP_AND : ECOOP_OR,
-                     wrap ? (LPARAM)(~ECO_AUTOHSCROLL)
-                          : (LPARAM)ECO_AUTOHSCROLL);
-    }
-
-    SetWindowPos(edit, NULL, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
-                 SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    /* RichEdit wrap mode is fixed when the control is recreated.  Do not
+       re-enable WS_HSCROLL/WS_VSCROLL on every ShowDoc: doing so makes the
+       control think a hidden scrollbar is already visible, so it never
+       lays the bar out when the text later overflows. */
     UpdateEditorHorizontalScroll(edit, !wrap);
 }
 
@@ -1980,7 +2167,7 @@ static void ApplyEditorWrapState(HWND edit, BOOL wrap)
 static void RefreshEditorHorizontalLayout(HWND edit, BOOL horizontalAllowed)
 {
     SCROLLINFO si;
-    BOOL needed = horizontalAllowed;
+    BOOL needed = FALSE;
 
     if (!edit || !IsWindow(edit)) return;
 
@@ -1992,17 +2179,23 @@ static void RefreshEditorHorizontalLayout(HWND edit, BOOL horizontalAllowed)
     ZeroMemory(&si, sizeof(si));
     si.cbSize = sizeof(si);
     si.fMask = SIF_RANGE | SIF_PAGE;
-    if (GetScrollInfo(edit, SB_HORZ, &si)) {
-        int pageAdjust = si.nPage > 0 ? (int)si.nPage - 1 : 0;
-        int maxScrollPos = si.nMax - pageAdjust;
-        needed = maxScrollPos > si.nMin + 1;
+    if (GetScrollInfo(edit, SB_HORZ, &si) && si.nPage > 0) {
+        long long span = (long long)si.nMax - (long long)si.nMin + 1;
+        needed = span > (long long)si.nPage;
     }
     ShowScrollBar(edit, SB_HORZ, needed);
 }
 
-/* Show the horizontal bar only when RichEdit really has overflow. */
+/* RichEdit manages both scrollbars itself once they start hidden.  Keep the
+   manual fallback only for the plain EDIT control used on very old systems. */
 static void UpdateEditorHorizontalScroll(HWND edit, BOOL horizontalAllowed)
 {
+    if (!edit || !IsWindow(edit)) return;
+    if (lstrcmpA(Highlight_EditorClass(), "EDIT") != 0) {
+        if (!horizontalAllowed)
+            ShowScrollBar(edit, SB_HORZ, FALSE);
+        return;
+    }
     RefreshEditorHorizontalLayout(edit, horizontalAllowed);
 }
 
@@ -2015,13 +2208,17 @@ static void RepairActiveEditorScroll(void)
     int caretLine, first, lineCount;
     RECT rc, fmt;
     LONG style;
+    BOOL richEdit;
 
     if (!d || !d->edit || !IsWindow(d->edit)) return;
     edit = d->edit;
+    richEdit = lstrcmpA(Highlight_EditorClass(), "EDIT") != 0;
 
-    style = GetWindowLongA(edit, GWL_STYLE);
-    if (!(style & WS_VSCROLL))
-        SetWindowLongA(edit, GWL_STYLE, style | WS_VSCROLL);
+    if (!richEdit) {
+        style = GetWindowLongA(edit, GWL_STYLE);
+        if (!(style & WS_VSCROLL))
+            SetWindowLongA(edit, GWL_STYLE, style | WS_VSCROLL);
+    }
 
     GetClientRect(edit, &rc);
     ZeroMemory(&fmt, sizeof(fmt));
@@ -2045,9 +2242,20 @@ static void RepairActiveEditorScroll(void)
             SendMessageW(edit, EM_LINESCROLL, 0, (LPARAM)(caretLine - first));
     }
 
-    ShowScrollBar(edit, SB_VERT, TRUE);
+    if (!richEdit)
+        ShowScrollBar(edit, SB_VERT, TRUE);
     UpdateEditorHorizontalScroll(edit, !DocWrapEnabled(d));
     InvalidateRect(edit, NULL, TRUE);
+}
+
+static int ExplorerMaxWidth(int W)
+{
+    int maxW = W * 2 / 5;
+    if (maxW < EXPLORER_MIN_W) maxW = EXPLORER_MIN_W;
+    if (maxW > W - 100 - EXPLORER_SPLIT_W)
+        maxW = W - 100 - EXPLORER_SPLIT_W;
+    if (maxW < 60) maxW = 60;
+    return maxW;
 }
 
 static void Layout(void)
@@ -2057,7 +2265,8 @@ static void Layout(void)
     int tabY, statusY, outTop = 0;
     int closeX, stopX, clearX;
     int contentTop = HEADER_H;
-    BOOL md;
+    int sidebarW = 0, leftW = 0, workspaceW;
+    BOOL md, showExplorer;
     int i;
 
     if (!g_hMain) return;
@@ -2074,6 +2283,28 @@ static void Layout(void)
         contentTop = HEADER_H + (g_findExpanded ? FIND_BAR_H * 2 : FIND_BAR_H);
         LayoutFindBar(W);
     }
+
+    showExplorer = g_explorerVisible && g_hExplorer &&
+                   (tabY - contentTop > 10);
+    if (showExplorer) {
+        int maxSide = ExplorerMaxWidth(W);
+        sidebarW = g_explorerWidth;
+        if (sidebarW < EXPLORER_MIN_W) sidebarW = EXPLORER_MIN_W;
+        if (sidebarW > maxSide) sidebarW = maxSide;
+        if (sidebarW < 20) sidebarW = 20;
+        leftW = sidebarW + EXPLORER_SPLIT_W;
+        if (leftW > W - 60) {
+            leftW = W - 60;
+            sidebarW = leftW - EXPLORER_SPLIT_W;
+        }
+        if (sidebarW < 1) {
+            sidebarW = 0;
+            leftW = 0;
+            showExplorer = FALSE;
+        }
+    }
+    workspaceW = W - leftW;
+    if (workspaceW < 1) workspaceW = 1;
 
     for (i = 0; i < 4; ++i) {
         int x = 0;
@@ -2093,6 +2324,23 @@ static void Layout(void)
     if (g_hTab) MoveWindow(g_hTab, 0, tabY, W, TAB_H, TRUE);
     LayoutTabCloseButtons();
 
+    if (g_hExplorer) {
+        if (showExplorer) {
+            int explorerH = tabY - contentTop;
+            if (explorerH < 20) explorerH = 20;
+            MoveWindow(g_hExplorer, 0, contentTop, sidebarW, explorerH, TRUE);
+            ShowWindow(g_hExplorer, SW_SHOW);
+            if (g_hExplorerSplit) {
+                MoveWindow(g_hExplorerSplit, sidebarW, contentTop,
+                           EXPLORER_SPLIT_W, explorerH, TRUE);
+                ShowWindow(g_hExplorerSplit, SW_SHOW);
+            }
+        } else {
+            ShowWindow(g_hExplorer, SW_HIDE);
+            if (g_hExplorerSplit) ShowWindow(g_hExplorerSplit, SW_HIDE);
+        }
+    }
+
     centerBottom = tabY;
     if (g_outputVisible) {
         outTop = tabY - OUT_PANEL_H;
@@ -2103,11 +2351,16 @@ static void Layout(void)
         stopX = closeX - 8 - 64;
         clearX = stopX - 8 - 64;
 
-        MoveWindow(g_outTitle, 10, outTop, clearX - 16, OUT_TITLE_H, TRUE);
+        {
+            int titleX = leftW + 10;
+            int titleW = clearX - titleX - 16;
+            if (titleW < 40) titleW = 40;
+            MoveWindow(g_outTitle, titleX, outTop, titleW, OUT_TITLE_H, TRUE);
+        }
         MoveWindow(g_btnCloseOut, closeX, outTop + 2, 64, 20, TRUE);
         MoveWindow(g_btnStop, stopX, outTop + 2, 64, 20, TRUE);
         MoveWindow(g_btnClearOut, clearX, outTop + 2, 64, 20, TRUE);
-        MoveWindow(g_outEdit, 0, outTop + OUT_TITLE_H, W,
+        MoveWindow(g_outEdit, leftW, outTop + OUT_TITLE_H, workspaceW,
                    OUT_PANEL_H - OUT_TITLE_H, TRUE);
         ShowWindow(g_outTitle, SW_SHOW);
         ShowWindow(g_outEdit, SW_SHOW);
@@ -2125,19 +2378,19 @@ static void Layout(void)
     editorH = centerBottom - contentTop;
     if (editorH < 20) editorH = 20;
     md = ActiveIsMarkdown();
-    editorW = md ? W / 2 : W;
+    editorW = md ? workspaceW / 2 : workspaceW;
 
     for (i = 0; i < g_docCount; ++i) {
         if (g_docs[i].edit)
-            MoveWindow(g_docs[i].edit, 0, contentTop,
-                       md && i == g_active ? editorW : W,
+            MoveWindow(g_docs[i].edit, leftW, contentTop,
+                       md && i == g_active ? editorW : workspaceW,
                        editorH, TRUE);
     }
 
     if (g_hPreview) {
         if (md) {
-            MoveWindow(g_hPreview, editorW, contentTop, W - editorW,
-                       editorH, TRUE);
+            MoveWindow(g_hPreview, leftW + editorW, contentTop,
+                       workspaceW - editorW, editorH, TRUE);
             ShowWindow(g_hPreview, SW_SHOW);
         } else {
             ShowWindow(g_hPreview, SW_HIDE);
@@ -2148,6 +2401,7 @@ static void Layout(void)
         UpdateEditorHorizontalScroll(
             g_docs[g_active].edit, !DocWrapEnabled(&g_docs[g_active]));
     }
+    UpdateExplorerTooltipRect();
 }
 
 static void ShowDoc(int idx)
@@ -2169,8 +2423,8 @@ static void ShowDoc(int idx)
         ApplyControlScrollTheme(g_docs[idx].edit);
         ApplyEditorWrapState(g_docs[idx].edit, DocWrapEnabled(&g_docs[idx]));
         if (!g_docs[idx].largeMode)
-            ApplyEditorHighlightView(g_docs[idx].edit, g_docs[idx].path,
-                                     g_darkMode);
+            ApplyEditorHighlightView(g_docs[idx].edit,
+                                     DocSourceName(&g_docs[idx]), g_darkMode);
     }
     if (g_findVisible) FindRefresh(FALSE);
     UpdateTitle();
@@ -2792,12 +3046,7 @@ static BOOL StreamOutFinish(StreamOutState *s)
 
 static void SetEditorDefaultColor(HWND edit, BOOL dark)
 {
-    JSimpleCharFormatW cf;
-    ZeroMemory(&cf, sizeof(cf));
-    cf.cbSize = sizeof(cf);
-    cf.dwMask = CFM_COLOR;
-    cf.crTextColor = dark ? RGB(220, 220, 220) : RGB(0, 0, 0);
-    SendMessageW(edit, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
+    Highlight_SetDefaultFormat(edit, dark ? RGB(220, 220, 220) : RGB(0, 0, 0));
 }
 
 static BOOL LoadDocLarge(Doc *d, const char *path)
@@ -2821,6 +3070,7 @@ static BOOL LoadDocLarge(Doc *d, const char *path)
     d->curHash[0] = '\0';
     lstrcpynA(d->path, path, MAX_PATH);
     JBaseName(path, d->name, sizeof(d->name));
+    d->autoName = FALSE;
 
     h = CreateFileA(path, GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -2947,6 +3197,7 @@ static BOOL SaveDocLarge(Doc *d, const char *path)
 
     lstrcpynA(d->path, path, MAX_PATH);
     JBaseName(path, d->name, sizeof(d->name));
+    d->autoName = FALSE;
     d->markdownMode = MDIsMarkdownPath(path);
     d->modified = FALSE;
     d->historyDirty = FALSE;
@@ -3019,6 +3270,7 @@ static BOOL LoadDoc(Doc *d, const char *path)
 
     lstrcpynA(d->path, path, MAX_PATH);
     JBaseName(path, d->name, sizeof(d->name));
+    d->autoName = FALSE;
     lstrcpynA(d->savedHash, fileHash, sizeof(d->savedHash));
     lstrcpynA(d->curHash, fileHash, sizeof(d->curHash));
     HistRebuildChain(d, fileHash);
@@ -3053,7 +3305,6 @@ static BOOL LoadDoc(Doc *d, const char *path)
 
 static BOOL SaveDoc(Doc *d, const char *path)
 {
-    int len;
     char *text;
     unsigned char *bytes;
     DWORD size;
@@ -3092,6 +3343,7 @@ static BOOL SaveDoc(Doc *d, const char *path)
 
     lstrcpynA(d->path, path, MAX_PATH);
     JBaseName(path, d->name, sizeof(d->name));
+    d->autoName = FALSE;
     d->markdownMode = MDIsMarkdownPath(path);
     if (firstSave)
         HistPersistMemoryChain(d, path);
@@ -3110,7 +3362,7 @@ static BOOL SaveDoc(Doc *d, const char *path)
         int saveIdx = FindEdit(d->edit);
         if (saveIdx >= 0) RecreateDocEditor(saveIdx);
     }
-    ApplyEditorHighlight(d->edit, d->path, g_darkMode);
+    ApplyEditorHighlight(d->edit, DocSourceName(d), g_darkMode);
     ApplyEditorWrapState(d->edit, DocWrapEnabled(d));
     d->editSignature = EditorSignature(d->edit);
     SendMessageW(d->edit, EM_SETMODIFY, FALSE, 0);
@@ -3145,6 +3397,12 @@ static HWND CreateDocEditorWindow(int idx)
         SendMessageW(edit, WM_SETFONT, (WPARAM)d->font, TRUE);
         g_editOldProc[idx] = (WNDPROC)SetWindowLongW(
             edit, GWL_WNDPROC, (LONG)EditorSubclassProc);
+        if (lstrcmpA(Highlight_EditorClass(), "EDIT") != 0) {
+            /* Start from a clean, hidden scrollbar state.  RichEdit then
+               shows/hides both bars itself as text grows or shrinks. */
+            ShowScrollBar(edit, SB_HORZ, FALSE);
+            ShowScrollBar(edit, SB_VERT, FALSE);
+        }
     }
     d->wrapApplied = wrap;
     return edit;
@@ -3185,7 +3443,7 @@ static void RecreateDocEditor(int idx)
         if (text) EditorSetTextUtf8(newEdit, text);
         d->textLenDirty = TRUE;
         ApplyControlScrollTheme(newEdit);
-        ApplyEditorHighlight(newEdit, d->path, g_darkMode);
+        ApplyEditorHighlight(newEdit, DocSourceName(d), g_darkMode);
         ApplyEditorWrapState(newEdit, DocWrapEnabled(d));
         d->wrapApplied = DocWrapEnabled(d);
 
@@ -3208,11 +3466,13 @@ static void RecreateDocEditor(int idx)
     g_suppressEditorChange = FALSE;
 }
 
-static int NewDoc(const char *path)
+static int NewDocInternal(const char *path, const char *newName)
 {
     int idx;
     TCITEMA ti;
     char label[140];
+    BOOL opening = (path && path[0]);
+    BOOL namedNew = (!opening && newName && newName[0]);
 
     if (g_docCount >= MAX_DOCS) return -1;
     idx = g_docCount;
@@ -3222,10 +3482,22 @@ static int NewDoc(const char *path)
     g_docs[idx].markdownMode = FALSE;
     g_docs[idx].historyPos = -1;
     g_docs[idx].font = MakeEditorFont(g_fontSize);
-    /* Set the path before creating the editor so wrap style matches the
-       file type immediately and ShowDoc does not recreate a code editor. */
-    if (path && path[0])
+    /* Set path/name before creating the editor so wrap style and Markdown
+       mode match the file type immediately. */
+    if (opening) {
         lstrcpynA(g_docs[idx].path, path, MAX_PATH);
+        JBaseName(path, g_docs[idx].name, sizeof(g_docs[idx].name));
+        g_docs[idx].autoName = FALSE;
+    } else if (namedNew) {
+        lstrcpynA(g_docs[idx].name, newName, sizeof(g_docs[idx].name));
+        g_docs[idx].autoName = FALSE;
+    } else {
+        lstrcpynA(g_docs[idx].name, Tr("untitled", "Untitled"),
+                   sizeof(g_docs[idx].name));
+        g_docs[idx].autoName = TRUE;
+    }
+    if (MDIsMarkdownPath(DocSourceName(&g_docs[idx])))
+        g_docs[idx].markdownMode = TRUE;
     g_docs[idx].edit = CreateDocEditorWindow(idx);
     /* Keep the editor hidden until LoadDoc (including any cache-restore
        prompt) has finished and ShowDoc applies the final layout. Otherwise
@@ -3233,11 +3505,7 @@ static int NewDoc(const char *path)
     if (g_docs[idx].edit)
         ShowWindow(g_docs[idx].edit, SW_HIDE);
 
-    JBaseName(NULL, g_docs[idx].name, sizeof(g_docs[idx].name));
-    if (!path || !path[0])
-        lstrcpynA(g_docs[idx].name, Tr("untitled", "Untitled"),
-                   sizeof(g_docs[idx].name));
-    MakeLabel(&g_docs[idx], label, sizeof(label));
+    MakeLabel(&g_docs[idx], label);
     ZeroMemory(&ti, sizeof(ti));
     ti.mask = TCIF_TEXT;
     ti.pszText = label;
@@ -3247,7 +3515,7 @@ static int NewDoc(const char *path)
 
     ++g_docCount;
 
-    if (path && path[0]) {
+    if (opening) {
         if (!LoadDoc(&g_docs[idx], path)) {
             /* Keep OpenPath's failure check intact even though path was set
                early so the editor wrap style matches the file type. */
@@ -3257,19 +3525,30 @@ static int NewDoc(const char *path)
         }
     }
     if (!g_docs[idx].largeMode) {
-        if (path && path[0])
-            ApplyEditorHighlightView(g_docs[idx].edit, path, g_darkMode);
+        const char *hlName = DocSourceName(&g_docs[idx]);
+        if (opening && hlName[0])
+            ApplyEditorHighlightView(g_docs[idx].edit, hlName, g_darkMode);
         else
-            ApplyEditorHighlight(g_docs[idx].edit, "", g_darkMode);
+            ApplyEditorHighlight(g_docs[idx].edit, hlName, g_darkMode);
     }
     ShowDoc(idx);
-    if (!path || !path[0]) {
+    if (!opening) {
         /* Keep an explicit empty root so Undo can return to the first buffer state. */
         HistSnapshotEditor(&g_docs[idx]);
         g_docs[idx].historyDirty = FALSE;
     }
     g_docs[idx].editSignature = EditorSignature(g_docs[idx].edit);
     return idx;
+}
+
+static int NewDoc(const char *path)
+{
+    return NewDocInternal(path, NULL);
+}
+
+static int NewDocNamed(const char *name)
+{
+    return NewDocInternal(NULL, name);
 }
 
 static BOOL CloseDoc(int idx, BOOL ask)
@@ -3383,12 +3662,6 @@ static void StartInteractiveShell(const char *workDir)
     SetTimer(g_hMain, 2, 100, NULL);
 }
 
-static void AppendOutputWide(const WCHAR *wide, int len)
-{
-    if (!g_outEdit || !wide || len <= 0) return;
-    TermAppendWide(g_outEdit, wide, len);
-}
-
 static void ShowOutput(BOOL show)
 {
     g_outputVisible = show;
@@ -3405,7 +3678,22 @@ static void AppendOutput(const char *text)
 
 static void ClearOutput(void)
 {
-    if (g_outEdit) TermClear(g_outEdit);
+    if (!g_outEdit) return;
+
+    /* Idle interactive cmd.exe: behave like the console cls command. A local
+       clear alone leaves cmd's own input cursor and our terminal model out of
+       sync, so cancel any partial input and ask cmd to clear the screen.
+       While a child program is running, only clear our local display and keep
+       the active output line so subsequent output continues from it. */
+    if (g_shellMode && RunnerIsRunning(&g_runner) && RunnerIsPty(&g_runner) &&
+        !RunnerHasActiveChild(&g_runner)) {
+        TermClear(g_outEdit);
+        RunnerWriteRaw(&g_runner, "\x03", 1);
+        RunnerWriteRaw(&g_runner, "cls\r", 4);
+        return;
+    }
+
+    TermClear(g_outEdit);
 }
 
 static void TerminalFallbackInput(const char *data, int len)
@@ -3465,6 +3753,167 @@ static void TerminalResizeCallback(int cols, int rows)
         RunnerResize(&g_runner, cols, rows);
 }
 
+static BOOL PointInOutputPanelScreen(int sx, int sy)
+{
+    RECT r;
+    POINT pt;
+
+    if (!g_outputVisible || !g_outEdit || !IsWindowVisible(g_outEdit))
+        return FALSE;
+    if (!GetWindowRect(g_outEdit, &r)) return FALSE;
+    r.top -= OUT_TITLE_H;
+    pt.x = sx;
+    pt.y = sy;
+    return PtInRect(&r, pt) != 0;
+}
+
+static void QuotePathArg(char *out, DWORD size, const char *path)
+{
+    if (!out || size == 0) return;
+    out[0] = '\0';
+    if (!path) return;
+    if (path[0] == '"')
+        lstrcpynA(out, path, (int)size);
+    else
+        wsprintfA(out, "\"%s\"", path);
+}
+
+/* Handle folders/files dropped onto the Output / CMD panel.
+   - A folder switches the persistent shell (or starts one) into that folder.
+   - Files are appended as quoted full paths on the current command line. */
+static BOOL TerminalDropHandle(const char *const *paths, int count)
+{
+    int i, dirIndex = -1, fileCount = 0;
+    char dir[MAX_PATH];
+
+    if (!g_outEdit || !paths || count <= 0) return FALSE;
+
+    if (RunnerIsRunning(&g_runner) && RunnerHasActiveChild(&g_runner)) {
+        JMessageBox(g_hMain,
+                    Tr("terminal.drop_busy",
+                       "A program is still running in the output panel. Click Stop to terminate it before dropping a folder or file."),
+                    APP_NAME, MB_OK | MB_ICONINFORMATION);
+        return FALSE;
+    }
+
+    for (i = 0; i < count; ++i) {
+        DWORD attr;
+        if (!paths[i] || !paths[i][0]) continue;
+        attr = GetFileAttributesA(paths[i]);
+        if (attr == INVALID_FILE_ATTRIBUTES) continue;
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+            if (dirIndex < 0) dirIndex = i;
+        } else {
+            ++fileCount;
+        }
+    }
+
+    if (dirIndex >= 0 && fileCount == 0) {
+        char qDir[MAX_PATH * 2 + 4];
+        char line[MAX_PATH * 2 + 16];
+
+        lstrcpynA(dir, paths[dirIndex], sizeof(dir));
+        if (!dir[0]) return FALSE;
+        ShowOutput(TRUE);
+        if (!RunnerIsRunning(&g_runner)) {
+            StartInteractiveShell(dir);
+            return RunnerIsRunning(&g_runner);
+        }
+        QuotePathArg(qDir, sizeof(qDir), dir);
+        wsprintfA(line, "cd /d %s", qDir);
+        TerminalInputCallback(line, (int)strlen(line));
+        TerminalInputCallback("\r", 1);
+        lstrcpynA(g_lastWorkDir, dir, sizeof(g_lastWorkDir));
+        g_shellMode = TRUE;
+        g_wasRunning = TRUE;
+        SetTimer(g_hMain, 2, 80, NULL);
+        return TRUE;
+    }
+
+    if (fileCount > 0) {
+        char append[4096];
+        size_t used = 0;
+
+        append[0] = '\0';
+        for (i = 0; i < count; ++i) {
+            DWORD attr;
+            char qPath[MAX_PATH * 2 + 4];
+            size_t n;
+            if (!paths[i] || !paths[i][0]) continue;
+            attr = GetFileAttributesA(paths[i]);
+            if (attr == INVALID_FILE_ATTRIBUTES ||
+                (attr & FILE_ATTRIBUTE_DIRECTORY))
+                continue;
+            QuotePathArg(qPath, sizeof(qPath), paths[i]);
+            n = strlen(qPath);
+            if (used + n + 2 >= sizeof(append)) break;
+            if (used > 0) append[used++] = ' ';
+            memcpy(append + used, qPath, n);
+            used += n;
+            append[used] = '\0';
+        }
+        if (used == 0) return FALSE;
+        if (used + 2 < sizeof(append)) {
+            append[used++] = ' ';
+            append[used] = '\0';
+        }
+        ShowOutput(TRUE);
+        if (!RunnerIsRunning(&g_runner)) {
+            if (!g_lastWorkDir[0])
+                CurrentFileDir(g_lastWorkDir, sizeof(g_lastWorkDir));
+            StartInteractiveShell(g_lastWorkDir);
+            if (!RunnerIsRunning(&g_runner)) return FALSE;
+        }
+        TerminalInputCallback(append, (int)used);
+        SetFocus(g_outEdit);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static WNDPROC g_termOldProc = NULL;
+
+static LRESULT CALLBACK TerminalSubclassProc(HWND hwnd, UINT msg,
+                                             WPARAM wp, LPARAM lp)
+{
+    if (msg == 0x0233) { /* WM_DROPFILES */
+        typedef UINT (WINAPI *DragQueryFileAFn)(HANDLE, UINT, LPSTR, UINT);
+        typedef void (WINAPI *DragFinishFn)(HANDLE);
+        HMODULE shell32 = LoadLibraryA("shell32.dll");
+        DragQueryFileAFn queryFile = shell32
+            ? (DragQueryFileAFn)GetProcAddress(shell32, "DragQueryFileA")
+            : NULL;
+        DragFinishFn finish = shell32
+            ? (DragFinishFn)GetProcAddress(shell32, "DragFinish") : NULL;
+        HANDLE drop = (HANDLE)wp;
+        char storage[32][MAX_PATH];
+        const char *list[32];
+        int n = 0;
+        UINT count = queryFile ? queryFile(drop, 0xFFFFFFFF, NULL, 0) : 0;
+        UINT i;
+
+        for (i = 0; i < count && n < 32; ++i) {
+            storage[n][0] = '\0';
+            if (queryFile(drop, i, storage[n], MAX_PATH) == 0) continue;
+            list[n] = storage[n];
+            ++n;
+        }
+        if (n > 0) TerminalDropHandle(list, n);
+        if (finish) finish(drop);
+        if (shell32) FreeLibrary(shell32);
+        return 0;
+    }
+    if (msg == WM_NCDESTROY && g_termOldProc) {
+        WNDPROC old = g_termOldProc;
+        g_termOldProc = NULL;
+        SetWindowLongA(hwnd, GWL_WNDPROC, (LONG)old);
+        return CallWindowProcA(old, hwnd, msg, wp, lp);
+    }
+    return g_termOldProc
+        ? CallWindowProcA(g_termOldProc, hwnd, msg, wp, lp)
+        : DefWindowProcA(hwnd, msg, wp, lp);
+}
+
 static BOOL SaveActiveOrPrompt(void)
 {
     Doc *d = ActiveDoc();
@@ -3496,7 +3945,7 @@ static BOOL IsCppExtension(const char *ext)
  * compileOnly=TRUE : compiler/build-tool profile only.
  * missingTool receives the first executable key that is not configured/found.
  */
-static BOOL BuildCodeCommand(char *cmd, DWORD cmdSize, const char *path,
+static BOOL BuildCodeCommand(char *cmd, const char *path,
                              char *workDir, DWORD workDirSize,
                              BOOL compileOnly, const char **missingTool)
 {
@@ -3746,7 +4195,7 @@ static void RunCode(BOOL compileOnly)
     if (!SaveActiveOrPrompt()) return;
     if (!d->path[0]) return;
 
-    ok = BuildCodeCommand(cmd, sizeof(cmd), d->path,
+    ok = BuildCodeCommand(cmd, d->path,
                          workDir, sizeof(workDir),
                          compileOnly, &missing);
     if (!ok || !cmd[0]) {
@@ -3794,6 +4243,16 @@ static void FindGitWorkDir(char *out, DWORD size)
     if (out && size) out[0] = '\0';
     if (!out || size == 0) return;
 
+    /* The output panel has its own current directory, which can be changed by
+       dragging a folder into the terminal. Git commands should run exactly
+       where the user positioned the output panel instead of jumping back to
+       the active file's directory or JDEdit's exe directory. */
+    if (g_lastWorkDir[0] &&
+        GetFileAttributesA(g_lastWorkDir) != INVALID_FILE_ATTRIBUTES) {
+        lstrcpynA(out, g_lastWorkDir, size);
+        return;
+    }
+
     if (d && d->path[0]) {
         lstrcpynA(cur, d->path, MAX_PATH);
         slash = cur + strlen(cur);
@@ -3831,19 +4290,19 @@ static void FindGitWorkDir(char *out, DWORD size)
 
 static void RunGitCommand(const char *gitArgs)
 {
-    char qGit[MAX_PATH * 2];
+    char gitCmd[MAX_PATH * 2];
     char extra[1024];
     char cmd[3072];
     char workDir[MAX_PATH];
 
     GetRunArg("git", extra, sizeof(extra));
-    JQuoteIfNeeded(qGit, sizeof(qGit), ToolPath("git"));
+    ToolCommandToken("git", gitCmd, sizeof(gitCmd));
     FindGitWorkDir(workDir, sizeof(workDir));
 
     if (extra[0])
-        wsprintfA(cmd, "\"%s\" %s %s", qGit, extra, gitArgs);
+        wsprintfA(cmd, "%s %s %s", gitCmd, extra, gitArgs);
     else
-        wsprintfA(cmd, "\"%s\" %s", qGit, gitArgs);
+        wsprintfA(cmd, "%s %s", gitCmd, gitArgs);
 
     LaunchCommand(cmd, workDir);
 }
@@ -3949,7 +4408,7 @@ static void ParentDirectoryOf(const char *path, char *out, DWORD size)
     lstrcpynA(out, temp, size);
 }
 
-static BOOL BrowseForFolderA(const char *title, char *out, DWORD outSize)
+static BOOL BrowseForFolderA(const char *title, char *out)
 {
     typedef BOOL (WINAPI *SHGetPathFromIDListAFn)(LPCVOID, LPSTR);
     typedef void (WINAPI *CoTaskMemFreeFn)(LPVOID);
@@ -4020,10 +4479,10 @@ static void GitClonePrompt(void)
     char target[MAX_PATH];
     char parent[MAX_PATH];
     char cmd[5200];
+    char gitCmd[MAX_PATH * 2];
     char qUrl[2200];
     char qTarget[700];
     char qParent[700];
-    char qGit[700];
     char extra[1024];
 
     url[0] = '\0';
@@ -4034,7 +4493,7 @@ static void GitClonePrompt(void)
         return;
     if (!BrowseForFolderA(Tr("git.clone_dest_title",
                              "Select destination directory"),
-                          dest, sizeof(dest)) || !dest[0])
+                          dest) || !dest[0])
         return;
 
     RepoNameFromUrl(url, repo, sizeof(repo));
@@ -4045,17 +4504,17 @@ static void GitClonePrompt(void)
     ParentDirectoryOf(target, parent, sizeof(parent));
 
     GetRunArg("git", extra, sizeof(extra));
-    JQuoteIfNeeded(qGit, sizeof(qGit), ToolPath("git"));
+    ToolCommandToken("git", gitCmd, sizeof(gitCmd));
     JQuoteIfNeeded(qUrl, sizeof(qUrl), url);
     JQuoteIfNeeded(qTarget, sizeof(qTarget), target);
     JQuoteIfNeeded(qParent, sizeof(qParent), parent);
     if (extra[0]) {
         wsprintfA(cmd,
-            "cd /d %s && \"%s\" %s clone %s %s && cd /d %s",
-            qParent, qGit, extra, qUrl, qTarget, qTarget);
+            "cd /d %s && %s %s clone %s %s && cd /d %s",
+            qParent, gitCmd, extra, qUrl, qTarget, qTarget);
     } else {
-        wsprintfA(cmd, "cd /d %s && \"%s\" clone %s %s && cd /d %s",
-            qParent, qGit, qUrl, qTarget, qTarget);
+        wsprintfA(cmd, "cd /d %s && %s clone %s %s && cd /d %s",
+            qParent, gitCmd, qUrl, qTarget, qTarget);
     }
 
     ShowOutput(TRUE);
@@ -4100,7 +4559,7 @@ static void FormatActive(void)
     const char *formatArgs = NULL;
 
     if (!d) return;
-    ext = JPathExt(d->path);
+    ext = JPathExt(DocSourceName(d));
     if (lstrcmpiA(ext, ".json") == 0) {
         JsonFormatBuiltin();
         return;
@@ -4182,6 +4641,9 @@ static void SyncActiveDocChange(int idx)
 
     if (d->largeMode) d->largeLenDirty = TRUE;
     d->textLenDirty = TRUE;
+    Highlight_Invalidate(d->edit);
+    if (idx == g_active && !d->largeMode)
+        ScheduleEditHighlight();
     d->editSignature = EditorSignature(d->edit);
     d->lastEditTick = GetTickCount();
     d->historyDirty = TRUE;
@@ -4247,16 +4709,15 @@ static void UpdateStatus(void)
     }
     if (chars < 0) chars = 0;
     needPreview = (d->mdDirty && !d->largeMode &&
-                   (d->markdownMode || MDIsMarkdownPath(d->path)) &&
-                   g_hPreview);
+                   DocIsMarkdown(d) && g_hPreview);
     if (needPreview)
         docText = EditorGetTextUtf8(d->edit);
 
     wsprintfA(s1, "Ln %d, Col %d", line + 1, col);
     wsprintfA(s2, "%s: %d", Tr("status.chars", "Chars"), chars);
     wsprintfA(s3, "%s",
-              (d->markdownMode || MDIsMarkdownPath(d->path))
-                ? "Markdown" : JFileTypeName(d->path));
+              DocIsMarkdown(d) ? "Markdown" :
+                                JFileTypeName(DocSourceName(d)));
     wsprintfA(s4, "%s | %s | %s",
               EncodingName(d->encoding), EolName(d->eol),
               d->modified ? Tr("status.modified", "Modified") :
@@ -4302,11 +4763,12 @@ static void ApplyEditorFontChange(void)
     }
     if (g_monoFont) DeleteObject(g_monoFont);
     g_monoFont = MakeEditorFont(g_fontSize);
+    Highlight_SetFont(g_fontFace, g_fontSize);
     g_suppressEditorChange = FALSE;
 
     if (g_active >= 0 && g_active < g_docCount && g_docs[g_active].edit) {
         HWND edit = g_docs[g_active].edit;
-        ApplyEditorHighlight(edit, g_docs[g_active].path, g_darkMode);
+        ApplyEditorHighlight(edit, DocSourceName(&g_docs[g_active]), g_darkMode);
         SendMessageW(edit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
         if (haveScroll)
             SendMessageW(edit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollPos);
@@ -4857,15 +5319,16 @@ static void AfterFindDocUpdate(Doc *d)
     RefreshTab(FindEdit(d->edit));
     UpdateTitle();
     UpdateStatus();
-    if (!d->largeMode) ApplyEditorHighlight(d->edit, d->path, g_darkMode);
+    if (!d->largeMode)
+        ApplyEditorHighlight(d->edit, DocSourceName(d), g_darkMode);
     ApplyMainMenu();
 }
 
 static void FindReplaceOne(void)
 {
     Doc *d = ActiveDoc();
-    WCHAR *text = NULL, *repl = NULL;
-    int textLen = 0, replLen = 0;
+    WCHAR *repl = NULL;
+    int replLen = 0;
     DWORD selStart = 0, selEnd = 0;
     int start, end;
 
@@ -5168,7 +5631,7 @@ static void JsonFormatBuiltin(void)
     RefreshTab(FindEdit(d->edit));
     UpdateTitle();
     UpdateStatus();
-    ApplyEditorHighlight(d->edit, d->path, g_darkMode);
+    ApplyEditorHighlight(d->edit, DocSourceName(d), g_darkMode);
     ApplyMainMenu();
     if (g_findVisible) FindRefresh(FALSE);
 }
@@ -5193,7 +5656,8 @@ static void ApplyWordWrap(BOOL enabled)
         } else {
             ApplyControlScrollTheme(edit);
             ApplyEditorWrapState(edit, shouldWrap);
-            ApplyEditorHighlight(edit, g_docs[idx].path, g_darkMode);
+            ApplyEditorHighlight(edit, DocSourceName(&g_docs[idx]),
+                                 g_darkMode);
             SetWindowPos(edit, NULL, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
                          SWP_FRAMECHANGED | SWP_NOACTIVATE);
@@ -5256,8 +5720,6 @@ static HMENU BuildFileMenu(void)
     int encVal = d ? d->encoding : g_defaultEncoding;
 
     AppendMenuA(m, MF_STRING, ID_FILE_NEW, Tr("file.new", "&New\tCtrl+N"));
-    AppendMenuA(m, MF_STRING, ID_FILE_NEW_MD,
-                Tr("file.new_md", "New &Markdown"));
     AppendMenuA(m, MF_SEPARATOR, 0, NULL);
     AppendMenuA(m, MF_STRING, ID_FILE_OPEN, Tr("file.open", "&Open...\tCtrl+O"));
     AppendMenuA(m, MF_STRING, ID_FILE_SAVE, Tr("file.save", "&Save\tCtrl+S"));
@@ -5288,7 +5750,8 @@ static HMENU BuildEditMenu(void)
 {
     HMENU m = CreatePopupMenu();
     Doc *wrapDoc = ActiveDoc();
-    BOOL wrapAllowed = wrapDoc != NULL && PathAllowsWrap(wrapDoc->path);
+    BOOL wrapAllowed = wrapDoc != NULL &&
+                        PathAllowsWrap(DocSourceName(wrapDoc));
     UINT wrapFlags = MF_STRING;
 
     AppendMenuA(m, MF_STRING, ID_EDIT_UNDO, Tr("edit.undo", "&Undo\tCtrl+Z"));
@@ -5407,7 +5870,6 @@ static void ShowToolsDialog(void)
 
 static HMENU BuildLanguageMenu(void)
 {
-    static const int groups[5] = {0, 1, 2, 3, 4};
     const char *groupKeys[5] = {
         "lang.group.chinese", "lang.group.english", "lang.group.europe",
         "lang.group.asia", "lang.group.middle_east"
@@ -5419,7 +5881,7 @@ static HMENU BuildLanguageMenu(void)
     HMENU groupMenu[5] = {NULL, NULL, NULL, NULL, NULL};
     const char *cur = I18n_CurrentLanguage();
     int current = FindLocaleIndex(cur);
-    int g, i;
+    int i;
 
     for (i = 0; i < LOCALE_COUNT && i < ID_LANG_MAX; ++i) {
         char label[512];
@@ -5504,6 +5966,8 @@ static void ApplyMainMenu(void)
     SetMenu(g_hMain, menu);
     if (old) DestroyMenu(old);
     DrawMenuBar(g_hMain);
+    UpdateExplorerChrome();
+    PaintMenuBarTrailing(g_hMain);
 }
 
 static void RefreshOutputChrome(void)
@@ -5602,39 +6066,63 @@ static void OpenFileDialog(void)
     (void)idx;
 }
 
+static const char *NewTypeLabel(int idx);
+static int NewFindTypeByExt(const char *ext);
+
 static void SaveAsDialog(void)
 {
     Doc *d = ActiveDoc();
     OPENFILENAMEA ofn;
     char path[MAX_PATH];
-    int filter;
+    const char *curExt;
+    char defExt[16];
+    char filter[512];
+    char label[128];
+    int pos = 0;
+    int typeIdx;
 
     if (!d) return;
+    curExt = JPathExt(DocSourceName(d));
+    if (curExt && curExt[0] == '.' && strlen(curExt) > 1 &&
+        strlen(curExt) < sizeof(defExt))
+        lstrcpynA(defExt, curExt, sizeof(defExt));
+    else
+        lstrcpynA(defExt, ".txt", sizeof(defExt));
     path[0] = '\0';
     if (d->path[0])
         lstrcpynA(path, d->path, MAX_PATH);
     else if (d->name[0])
         lstrcpynA(path, d->name, MAX_PATH);
 
+    /* Match the Save As filter to the document's actual extension instead of
+       presenting encoding variants that all force *.txt. */
+    typeIdx = NewFindTypeByExt(defExt);
+    if (typeIdx >= 0)
+        lstrcpynA(label, NewTypeLabel(typeIdx), sizeof(label));
+    else
+        wsprintfA(label, "Files (*%s)", defExt);
+    pos += wsprintfA(filter + pos, "%s", label);
+    filter[pos++] = '\0';
+    pos += wsprintfA(filter + pos, "*%s", defExt);
+    filter[pos++] = '\0';
+    pos += wsprintfA(filter + pos, "All files (*.*)");
+    filter[pos++] = '\0';
+    pos += wsprintfA(filter + pos, "*.*");
+    filter[pos++] = '\0';
+    filter[pos] = '\0';
+
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_hMain;
-    ofn.lpstrFilter =
-        "UTF-8 (*.txt)\0*.txt\0"
-        "UTF-8 BOM (*.txt)\0*.txt\0"
-        "ANSI (*.txt)\0*.txt\0"
-        "UTF-16 LE (*.txt)\0*.txt\0"
-        "All files (*.*)\0*.*\0";
+    ofn.lpstrFilter = filter;
     ofn.lpstrFile = path;
     ofn.nMaxFile = MAX_PATH;
-    ofn.nFilterIndex = d->encoding + 1;
+    ofn.nFilterIndex = 1;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
-    ofn.lpstrDefExt = "txt";
+    ofn.lpstrDefExt = defExt + 1;
 
     if (!GetSaveFileNameA(&ofn)) return;
-    JEnsureDefaultExtension(path, MAX_PATH, ".txt");
-    filter = ofn.nFilterIndex;
-    if (filter >= 1 && filter <= 4) d->encoding = filter - 1;
+    JEnsureDefaultExtension(path, MAX_PATH, defExt);
     if (!SaveDoc(d, path))
         JMessageBox(g_hMain, Tr("msg.save_failed", "Cannot save file."),
                     APP_NAME, MB_OK | MB_ICONERROR);
@@ -5681,7 +6169,7 @@ static void ChangeLanguage(int idx)
     I18n_Init(g_exeDir, lang);
     if (g_contextMenu) ApplyContextMenuRegistration(TRUE);
     for (int i = 0; i < g_docCount; ++i) {
-        if (!g_docs[i].path[0]) {
+        if (!g_docs[i].path[0] && g_docs[i].autoName) {
             lstrcpynA(g_docs[i].name, Tr("untitled", "Untitled"),
                        sizeof(g_docs[i].name));
             RefreshTab(i);
@@ -5854,7 +6342,7 @@ static void SaveArgsText(HWND edit, const char *section,
 
 static void BuildArgsText(const char **keys, int count,
                           void (*getter)(const char *, char *, DWORD),
-                          char *out, DWORD outSize)
+                          char *out)
 {
     int i;
     out[0] = '\0';
@@ -6024,7 +6512,7 @@ static LRESULT CALLBACK ToolsWndProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 
         BuildArgsText(g_runArgKeys,
                       (int)(sizeof(g_runArgKeys) / sizeof(g_runArgKeys[0])),
-                      GetRunArg, args, sizeof(args));
+                      GetRunArg, args);
         g_runArgsEdit = CreateWindowA("EDIT", args,
             WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE |
             ES_AUTOVSCROLL | WS_VSCROLL,
@@ -6049,7 +6537,7 @@ static LRESULT CALLBACK ToolsWndProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 
         BuildArgsText(g_compileArgKeys,
                       (int)(sizeof(g_compileArgKeys) / sizeof(g_compileArgKeys[0])),
-                      GetCompileArg, args, sizeof(args));
+                      GetCompileArg, args);
         g_compileArgsEdit = CreateWindowA("EDIT", args,
             WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE |
             ES_AUTOVSCROLL | WS_VSCROLL,
@@ -6313,6 +6801,690 @@ static BOOL PromptText(const char *title, const char *label,
 }
 
 /* ------------------------------------------------------------------ */
+/* New File dialog                                                     */
+/* One entry for every new document type. The chosen type controls the  */
+/* extension and is applied to the in-memory document before it is      */
+/* shown, so highlighting / Markdown mode are available immediately.    */
+/* ------------------------------------------------------------------ */
+
+#define NEW_CLIENT_W 440
+#define NEW_CLIENT_H 204
+
+typedef struct {
+    const char *ext;
+    const char *labelKey;
+    const char *fallbackLabel;
+} NewFileType;
+
+static const NewFileType g_newFileTypes[] = {
+    {".txt",  "new.type.text", "Plain Text (*.txt)"},
+    {".md",   NULL,            "Markdown (*.md)"},
+    {".java", NULL,            "Java (*.java)"},
+    {".js",   NULL,            "JavaScript (*.js)"},
+    {".py",   NULL,            "Python (*.py)"},
+    {".c",    NULL,            "C (*.c)"},
+    {".html", NULL,            "HTML (*.html)"},
+    {".xml",  NULL,            "XML (*.xml)"},
+    {".json", NULL,            "JSON (*.json)"},
+    {".go",   NULL,            "Go (*.go)"},
+    {".rs",   NULL,            "Rust (*.rs)"},
+    {".cpp",  NULL,            "C++ (*.cpp)"},
+    {".ts",   NULL,            "TypeScript (*.ts)"},
+    {".css",  NULL,            "CSS (*.css)"}
+};
+#define NEW_TYPE_COUNT ((int)(sizeof(g_newFileTypes) / sizeof(g_newFileTypes[0])))
+
+static char *g_newNameOut;
+static int g_newNameOutSize;
+static BOOL g_newAccepted;
+static int g_newTypeIndex;
+static BOOL g_newUpdating;
+static WNDPROC g_newEditOldProc;
+
+static const char *NewTypeLabel(int idx)
+{
+    if (idx < 0 || idx >= NEW_TYPE_COUNT) idx = 0;
+    if (g_newFileTypes[idx].labelKey)
+        return Tr(g_newFileTypes[idx].labelKey,
+                  g_newFileTypes[idx].fallbackLabel);
+    return g_newFileTypes[idx].fallbackLabel;
+}
+
+static int NewFindTypeByExt(const char *ext)
+{
+    int i;
+    if (!ext || !ext[0]) return -1;
+    for (i = 0; i < NEW_TYPE_COUNT; ++i) {
+        if (lstrcmpiA(ext, g_newFileTypes[i].ext) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static char *NewGetControlUtf8(HWND hwnd)
+{
+    int wlen = 0;
+    WCHAR *w;
+    char *utf8;
+
+    w = ControlGetTextWide(hwnd, &wlen);
+    if (!w) return NULL;
+    utf8 = WideToUtf8Alloc(w, wlen);
+    free(w);
+    return utf8;
+}
+
+static void NewTrim(char *s)
+{
+    char *p = s;
+    size_t n;
+
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
+                     s[n - 1] == '\r' || s[n - 1] == '\n')) {
+        s[--n] = '\0';
+    }
+}
+
+static BOOL NewNameInvalid(const char *name)
+{
+    size_t i, n;
+    if (!name || !name[0]) return TRUE;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return TRUE;
+    n = strlen(name);
+    if (name[n - 1] == '.') return TRUE;
+    for (i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 32 || strchr("\\/:*?\"<>|", (int)c) != NULL)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL NewExtractBase(const char *name, char *base, int baseSize)
+{
+    const char *dot;
+    size_t len;
+
+    dot = strrchr(name, '.');
+    if (dot && dot != name)
+        len = (size_t)(dot - name);
+    else
+        len = strlen(name);
+    while (len > 0 && (name[len - 1] == ' ' || name[len - 1] == '.'))
+        --len;
+    if (len == 0 || len >= (size_t)baseSize) return FALSE;
+    memcpy(base, name, len);
+    base[len] = '\0';
+    return TRUE;
+}
+
+static void NewMakeName(const char *input, const char *ext,
+                        char *out, int outSize)
+{
+    char base[512];
+    size_t baseLen, extLen;
+
+    if (!out || outSize <= 0) return;
+    out[0] = '\0';
+    if (!NewExtractBase(input ? input : "", base, (int)sizeof(base)))
+        return;
+    baseLen = strlen(base);
+    extLen = strlen(ext);
+    if (baseLen + extLen + 1 > (size_t)outSize) return;
+    memcpy(out, base, baseLen);
+    memcpy(out + baseLen, ext, extLen + 1);
+}
+
+static void NewSetError(HWND dlg, const char *msg)
+{
+    HWND err = GetDlgItem(dlg, IDC_NEW_ERR);
+    if (!err) return;
+    ControlSetTextUtf8(err, msg ? msg : "");
+    InvalidateRect(err, NULL, TRUE);
+}
+
+static void NewUpdateTypeButton(HWND dlg)
+{
+    HWND btn = GetDlgItem(dlg, IDC_NEW_TYPE);
+    if (!btn) return;
+    ControlSetTextUtf8(btn, NewTypeLabel(g_newTypeIndex));
+    InvalidateRect(btn, NULL, TRUE);
+}
+
+static void DrawNewTypeButton(DRAWITEMSTRUCT *dis)
+{
+    RECT r, textRect;
+    COLORREF bg, fg, border;
+    HBRUSH brush;
+    HPEN pen, oldPen;
+    HGDIOBJ oldFont;
+    char *text;
+    POINT tri[3];
+    int cx, cy;
+
+    if (!dis || dis->CtlType != ODT_BUTTON) return;
+    r = dis->rcItem;
+    if (dis->itemState & ODS_SELECTED)
+        bg = g_darkMode ? RGB(62, 62, 62) : RGB(225, 232, 242);
+    else
+        bg = ThemeEditorBg();
+    fg = ThemeEditorFg();
+    if (dis->itemState & ODS_FOCUS)
+        border = RGB(0, 120, 212);
+    else
+        border = g_darkMode ? RGB(82, 82, 82) : RGB(190, 190, 190);
+
+    brush = CreateSolidBrush(bg);
+    FillRect(dis->hDC, &r, brush);
+    DeleteObject(brush);
+
+    pen = CreatePen(PS_SOLID, 1, border);
+    oldPen = (HPEN)SelectObject(dis->hDC, pen);
+    SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+    Rectangle(dis->hDC, r.left, r.top, r.right, r.bottom);
+    SelectObject(dis->hDC, oldPen);
+    DeleteObject(pen);
+
+    text = NewGetControlUtf8(dis->hwndItem);
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, fg);
+    oldFont = g_uiFont ? SelectObject(dis->hDC, g_uiFont) : NULL;
+    textRect = r;
+    textRect.left += 12;
+    textRect.right -= 34;
+    DrawTextUtf8(dis->hDC, text ? text : "", -1, &textRect,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (text) free(text);
+
+    cx = r.right - 18;
+    cy = (r.top + r.bottom) / 2;
+    tri[0].x = cx - 4; tri[0].y = cy - 2;
+    tri[1].x = cx + 5; tri[1].y = cy - 2;
+    tri[2].x = cx;     tri[2].y = cy + 4;
+    {
+        HBRUSH ab = CreateSolidBrush(fg);
+        HPEN ap = CreatePen(PS_SOLID, 1, fg);
+        HGDIOBJ ob = SelectObject(dis->hDC, ab);
+        HGDIOBJ op = SelectObject(dis->hDC, ap);
+        Polygon(dis->hDC, tri, 3);
+        SelectObject(dis->hDC, ob);
+        SelectObject(dis->hDC, op);
+        DeleteObject(ab);
+        DeleteObject(ap);
+    }
+    if (oldFont) SelectObject(dis->hDC, oldFont);
+
+    if (dis->itemState & ODS_FOCUS) {
+        RECT fr = r;
+        InflateRect(&fr, -3, -3);
+        DrawFocusRect(dis->hDC, &fr);
+    }
+}
+
+static void NewApplyTypeToEdit(HWND dlg)
+{
+    HWND edit = GetDlgItem(dlg, IDC_NEW_NAME);
+    char *raw;
+    char trimmed[512];
+    char norm[512];
+    const char *base;
+
+    if (!edit) return;
+    raw = NewGetControlUtf8(edit);
+    lstrcpynA(trimmed, raw ? raw : "", sizeof(trimmed));
+    if (raw) free(raw);
+    NewTrim(trimmed);
+    base = trimmed[0] ? trimmed : Tr("untitled", "Untitled");
+    NewMakeName(base, g_newFileTypes[g_newTypeIndex].ext,
+                norm, (int)sizeof(norm));
+    if (!norm[0])
+        lstrcpynA(norm, base, sizeof(norm));
+    g_newUpdating = TRUE;
+    ControlSetTextUtf8(edit, norm);
+    g_newUpdating = FALSE;
+    NewSetError(dlg, "");
+    SendMessageA(edit, EM_SETSEL, 0, -1);
+    SetFocus(edit);
+}
+
+static void NewShowTypeMenu(HWND dlg)
+{
+    HMENU menu;
+    RECT rc;
+    int i, cmd;
+    HWND edit;
+
+    menu = CreatePopupMenu();
+    if (!menu) return;
+    for (i = 0; i < NEW_TYPE_COUNT; ++i) {
+        AppendMenuA(menu,
+                    MF_STRING | (i == g_newTypeIndex ? MF_CHECKED : 0),
+                    ID_NEW_TYPE_BASE + i, NewTypeLabel(i));
+    }
+    MenuSkinApply(menu, g_darkMode, g_uiFont, g_titleBrush);
+    GetWindowRect(GetDlgItem(dlg, IDC_NEW_TYPE), &rc);
+    cmd = (int)TrackPopupMenu(menu,
+        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+        rc.left, rc.bottom, 0, dlg, NULL);
+    DestroyMenu(menu);
+    /* MenuSkinApply stores item text in shared state. Re-skin the main menu
+       now that the popup is gone so the main menu bar still shows its own
+       labels instead of the file type entries. */
+    {
+        HMENU mainMenu = GetMenu(g_hMain);
+        if (mainMenu) {
+            MenuSkinApply(mainMenu, g_darkMode, g_uiFont, g_titleBrush);
+            DrawMenuBar(g_hMain);
+        }
+    }
+    if (cmd >= ID_NEW_TYPE_BASE && cmd < ID_NEW_TYPE_BASE + NEW_TYPE_COUNT) {
+        int idx = cmd - ID_NEW_TYPE_BASE;
+        if (idx != g_newTypeIndex) {
+            g_newTypeIndex = idx;
+            NewUpdateTypeButton(dlg);
+            NewApplyTypeToEdit(dlg);
+        } else {
+            edit = GetDlgItem(dlg, IDC_NEW_NAME);
+            if (edit) {
+                SetFocus(edit);
+                SendMessageA(edit, EM_SETSEL, 0, -1);
+            }
+        }
+    } else {
+        edit = GetDlgItem(dlg, IDC_NEW_NAME);
+        if (edit) SetFocus(edit);
+    }
+}
+
+static LRESULT CALLBACK NewNameEditProc(HWND hwnd, UINT msg,
+                                        WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_KEYDOWN) {
+        HWND dlg = GetParent(hwnd);
+        if (wp == VK_RETURN) {
+            SendMessageA(dlg, WM_COMMAND,
+                         MAKEWPARAM(IDC_BTN_OK, BN_CLICKED), 0);
+            return 0;
+        }
+        if (wp == VK_ESCAPE) {
+            SendMessageA(dlg, WM_COMMAND,
+                         MAKEWPARAM(IDC_BTN_CANCEL, BN_CLICKED), 0);
+            return 0;
+        }
+    }
+    return g_newEditOldProc
+               ? CallWindowProcA(g_newEditOldProc, hwnd, msg, wp, lp)
+               : DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static void NewNameChanged(HWND dlg)
+{
+    HWND edit;
+    char *raw;
+    const char *ext;
+    int idx;
+
+    if (g_newUpdating) return;
+    edit = GetDlgItem(dlg, IDC_NEW_NAME);
+    if (!edit) return;
+    raw = NewGetControlUtf8(edit);
+    if (raw) {
+        ext = strrchr(raw, '.');
+        if (ext && ext != raw) {
+            idx = NewFindTypeByExt(ext);
+            if (idx >= 0 && idx != g_newTypeIndex) {
+                g_newTypeIndex = idx;
+                NewUpdateTypeButton(dlg);
+            }
+        }
+        free(raw);
+    }
+    NewSetError(dlg, "");
+}
+
+static void NewAcceptDialog(HWND dlg)
+{
+    HWND edit = GetDlgItem(dlg, IDC_NEW_NAME);
+    char *raw;
+    char name[512];
+    char finalName[512];
+    const char *err = NULL;
+
+    if (!edit) return;
+    raw = NewGetControlUtf8(edit);
+    lstrcpynA(name, raw ? raw : "", sizeof(name));
+    if (raw) free(raw);
+    NewTrim(name);
+    if (!name[0]) {
+        err = Tr("new.err.empty", "Please enter a file name.");
+    } else if (NewNameInvalid(name)) {
+        err = Tr("new.err.invalid",
+                 "The file name contains invalid characters.");
+    } else {
+        NewMakeName(name, g_newFileTypes[g_newTypeIndex].ext,
+                    finalName, (int)sizeof(finalName));
+        if (!finalName[0] || strlen(finalName) >= 128) {
+            err = Tr("new.err.long", "The file name is too long.");
+        }
+    }
+    if (err) {
+        NewSetError(dlg, err);
+        SetFocus(edit);
+        SendMessageA(edit, EM_SETSEL, 0, -1);
+        return;
+    }
+    if (g_newNameOut && g_newNameOutSize > 0)
+        lstrcpynA(g_newNameOut, finalName, g_newNameOutSize);
+    g_newAccepted = TRUE;
+    DestroyWindow(dlg);
+}
+
+static LRESULT CALLBACK NewFileWndProc(HWND dlg, UINT msg,
+                                       WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE: {
+        HWND h;
+        int okX, cancelX;
+        int editY, editH;
+
+        ApplyDarkTitleBar(dlg);
+        g_newTypeIndex = 0;
+        g_newUpdating = FALSE;
+        g_newEditOldProc = NULL;
+
+        h = CreateWindowA("STATIC", Tr("new.name", "File name:"),
+            WS_CHILD | WS_VISIBLE, 18, 14, 404, 18,
+            dlg, NULL, g_hInst, NULL);
+        SendMessageA(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+
+        /* Draw the text box frame ourselves so the borderless edit child can be
+           fitted to the font height and centered vertically inside a 28px row. */
+        editH = 20;
+        {
+            HDC dc = GetDC(dlg);
+            if (dc) {
+                HGDIOBJ oldFont = SelectObject(dc,
+                    g_uiFont ? (HGDIOBJ)g_uiFont
+                             : GetStockObject(DEFAULT_GUI_FONT));
+                TEXTMETRICW tm;
+                if (GetTextMetricsW(dc, &tm)) {
+                    editH = (int)tm.tmHeight + 4;
+                    if (editH < 18) editH = 18;
+                    if (editH > 26) editH = 26;
+                }
+                if (oldFont) SelectObject(dc, oldFont);
+                ReleaseDC(dlg, dc);
+            }
+        }
+        editY = 36 + (28 - editH) / 2;
+        h = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            29, editY, 385, editH, dlg,
+            (HMENU)(INT_PTR)IDC_NEW_NAME, g_hInst, NULL);
+        SendMessageW(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        SendMessageW(h, EM_SETLIMITTEXT, 120, 0);
+        g_newEditOldProc = (WNDPROC)SetWindowLongW(
+            h, GWL_WNDPROC, (LONG)NewNameEditProc);
+
+        h = CreateWindowA("STATIC", Tr("new.type", "File type:"),
+            WS_CHILD | WS_VISIBLE, 18, 74, 404, 18,
+            dlg, NULL, g_hInst, NULL);
+        SendMessageA(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+
+        h = CreateWindowA("BUTTON", "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            18, 94, 404, 30, dlg,
+            (HMENU)(INT_PTR)IDC_NEW_TYPE, g_hInst, NULL);
+        SendMessageA(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        ControlSetTextUtf8(h, NewTypeLabel(g_newTypeIndex));
+
+        h = CreateWindowExW(0, L"STATIC", L"",
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+            18, 132, 404, 18, dlg,
+            (HMENU)(INT_PTR)IDC_NEW_ERR, g_hInst, NULL);
+        SendMessageW(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+
+        cancelX = NEW_CLIENT_W - 18 - 88;
+        okX = cancelX - 10 - 88;
+        h = CreateWindowA("BUTTON", Tr("button.ok", "OK"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            okX, 160, 88, 30, dlg,
+            (HMENU)(INT_PTR)IDC_BTN_OK, g_hInst, NULL);
+        SendMessageA(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        h = CreateWindowA("BUTTON", Tr("button.cancel", "Cancel"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            cancelX, 160, 88, 30, dlg,
+            (HMENU)(INT_PTR)IDC_BTN_CANCEL, g_hInst, NULL);
+        SendMessageA(h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+
+        {
+            char initName[256];
+            wsprintfA(initName, "%s%s", Tr("untitled", "Untitled"),
+                      g_newFileTypes[0].ext);
+            g_newUpdating = TRUE;
+            ControlSetTextUtf8(GetDlgItem(dlg, IDC_NEW_NAME), initName);
+            g_newUpdating = FALSE;
+        }
+        SetFocus(GetDlgItem(dlg, IDC_NEW_NAME));
+        SendMessageA(GetDlgItem(dlg, IDC_NEW_NAME), EM_SETSEL, 0, -1);
+        return 0;
+    }
+
+    case WM_MEASUREITEM:
+        if (MenuSkinMeasure((MEASUREITEMSTRUCT *)lp))
+            return TRUE;
+        break;
+
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT *dis = (DRAWITEMSTRUCT *)lp;
+        if (dis && dis->CtlType == ODT_MENU) {
+            if (MenuSkinDraw(dis))
+                return TRUE;
+            return FALSE;
+        }
+        if (dis && dis->CtlType == ODT_BUTTON &&
+            dis->CtlID == IDC_NEW_TYPE)
+            DrawNewTypeButton(dis);
+        else
+            DrawFlatButton(dis);
+        return TRUE;
+    }
+
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        int code = HIWORD(wp);
+        if (id == IDC_NEW_TYPE && code == BN_CLICKED) {
+            NewShowTypeMenu(dlg);
+            return 0;
+        }
+        if (id == IDC_NEW_NAME && code == EN_CHANGE) {
+            NewNameChanged(dlg);
+            return 0;
+        }
+        if (id == IDC_NEW_NAME &&
+            (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
+            RECT box;
+            SetRect(&box, 18, 36, 18 + 404, 36 + 28);
+            InflateRect(&box, 1, 1);
+            InvalidateRect(dlg, &box, FALSE);
+            return 0;
+        }
+        if (id == IDC_BTN_OK || id == IDOK) {
+            NewAcceptDialog(dlg);
+            return 0;
+        }
+        if (id == IDC_BTN_CANCEL || id == IDCANCEL) {
+            g_newAccepted = FALSE;
+            DestroyWindow(dlg);
+            return 0;
+        }
+        break;
+    }
+
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) {
+            g_newAccepted = FALSE;
+            DestroyWindow(dlg);
+            return 0;
+        }
+        if (wp == VK_RETURN) {
+            NewAcceptDialog(dlg);
+            return 0;
+        }
+        break;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(dlg, &ps);
+        if (dc) {
+            RECT box;
+            HBRUSH br;
+            HPEN pen, oldPen;
+            HGDIOBJ oldBrush;
+            BOOL focused;
+            SetRect(&box, 18, 36, 18 + 404, 36 + 28);
+            br = g_editorBrush ? g_editorBrush
+                               : (HBRUSH)GetStockObject(WHITE_BRUSH);
+            FillRect(dc, &box, br);
+            focused = (GetFocus() == GetDlgItem(dlg, IDC_NEW_NAME));
+            pen = CreatePen(PS_SOLID, 1,
+                            focused ? RGB(0, 120, 212) :
+                            (g_darkMode ? RGB(82, 82, 82)
+                                        : RGB(190, 190, 190)));
+            oldPen = (HPEN)SelectObject(dc, pen);
+            oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Rectangle(dc, box.left, box.top, box.right, box.bottom);
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
+        }
+        EndPaint(dlg, &ps);
+        return 0;
+    }
+
+    case WM_ERASEBKGND: {
+        RECT rc;
+        GetClientRect(dlg, &rc);
+        FillRect((HDC)wp, &rc, g_statusBrush);
+        return 1;
+    }
+
+    case WM_CTLCOLORDLG:
+        return (LRESULT)g_statusBrush;
+
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)wp, ThemeEditorFg());
+        SetBkColor((HDC)wp, ThemeEditorBg());
+        return (LRESULT)g_editorBrush;
+
+    case WM_CTLCOLORSTATIC:
+        if ((HWND)lp == GetDlgItem(dlg, IDC_NEW_ERR))
+            SetTextColor((HDC)wp,
+                g_darkMode ? RGB(255, 120, 120) : RGB(196, 43, 28));
+        else
+            SetTextColor((HDC)wp, ThemeStatusFg());
+        SetBkColor((HDC)wp, ThemeStatusBg());
+        return (LRESULT)g_statusBrush;
+
+    case WM_CLOSE:
+        g_newAccepted = FALSE;
+        DestroyWindow(dlg);
+        return 0;
+    }
+    return DefWindowProcA(dlg, msg, wp, lp);
+}
+
+static BOOL ShowNewFileDialog(char *nameOut, int nameOutSize)
+{
+    static BOOL registered = FALSE;
+    WNDCLASSA wc;
+    HWND dlg;
+    MSG msg;
+    RECT rc, workArea, clientRect;
+    int x, y, w, h;
+    DWORD style = WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE |
+                  WS_CLIPCHILDREN;
+    DWORD exStyle = WS_EX_DLGMODALFRAME;
+
+    if (!registered) {
+        ZeroMemory(&wc, sizeof(wc));
+        wc.lpfnWndProc = NewFileWndProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = g_statusBrush;
+        wc.lpszClassName = "JDEditNewFileWindow";
+        RegisterClassA(&wc);
+        registered = TRUE;
+    }
+
+    g_newNameOut = nameOut;
+    g_newNameOutSize = nameOutSize;
+    g_newAccepted = FALSE;
+    g_newTypeIndex = 0;
+
+    SetRect(&clientRect, 0, 0, NEW_CLIENT_W, NEW_CLIENT_H);
+    AdjustWindowRectEx(&clientRect, style, FALSE, exStyle);
+    w = clientRect.right - clientRect.left;
+    h = clientRect.bottom - clientRect.top;
+
+    EnableWindow(g_hMain, FALSE);
+    GetWindowRect(g_hMain, &rc);
+    x = rc.left + ((rc.right - rc.left) - w) / 2;
+    y = rc.top + ((rc.bottom - rc.top) - h) / 2;
+    SystemParametersInfoA(SPI_GETWORKAREA, 0, &workArea, 0);
+    if (x < workArea.left) x = workArea.left;
+    if (y < workArea.top) y = workArea.top;
+    if (x + w > workArea.right) x = workArea.right - w;
+    if (y + h > workArea.bottom) y = workArea.bottom - h;
+
+    dlg = CreateWindowExA(exStyle, "JDEditNewFileWindow",
+                          Tr("new.title", "New File"), style,
+                          x, y, w, h, g_hMain, NULL, g_hInst, NULL);
+    if (dlg) {
+        ApplyDarkTitleBar(dlg);
+        while (IsWindow(dlg)) {
+            if (GetMessageA(&msg, NULL, 0, 0) <= 0) break;
+            if (!IsDialogMessageA(dlg, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+        }
+    }
+    EnableWindow(g_hMain, TRUE);
+    SetForegroundWindow(g_hMain);
+    g_newNameOut = NULL;
+    g_newNameOutSize = 0;
+    return g_newAccepted;
+}
+
+static void CreateNewDocumentFromDialog(void)
+{
+    char name[512];
+    int idx;
+
+    if (!ShowNewFileDialog(name, sizeof(name))) return;
+    idx = NewDocNamed(name);
+    if (idx < 0) return;
+    if (MDIsMarkdownPath(name)) {
+        g_docs[idx].markdownMode = TRUE;
+        EditorSetTextUtf8(g_docs[idx].edit, MDDefaultTemplate());
+        g_docs[idx].textLenDirty = TRUE;
+        g_docs[idx].editSignature = EditorSignature(g_docs[idx].edit);
+        g_docs[idx].mdDirty = TRUE;
+        g_docs[idx].modified = TRUE;
+        g_docs[idx].lastEditTick = GetTickCount();
+        RefreshTab(idx);
+        UpdateTitle();
+        ShowDoc(idx);
+    }
+    UpdateStatus();
+}
+
+/* ------------------------------------------------------------------ */
 /* Select Font dialog                                                  */
 /* Fonts are enumerated only when this dialog opens, so startup stays   */
 /* fast and the Edit menu never grows with the installed font list.    */
@@ -6347,14 +7519,13 @@ static void PaintFontListScrollbar(HWND hwnd)
     int sbX, sbY, sbW, sbH;
     int arrowH, trackTop, trackH, midX;
     int total, page, pos, posRange, thumbH, thumbY;
-    int winW, winH;
+    int winW;
 
     if (!g_darkMode || !hwnd || !IsWindow(hwnd)) return;
     if (!GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr)) return;
     org.x = 0; org.y = 0;
     ClientToScreen(hwnd, &org);
     winW = wr.right - wr.left;
-    winH = wr.bottom - wr.top;
     sbX = org.x - wr.left + cr.right;
     sbY = org.y - wr.top + cr.top;
     sbW = winW - sbX;
@@ -6806,20 +7977,29 @@ typedef struct {
     UINT flags;
 } JTabHitTestInfo;
 
-static int TabCloseHit(HWND hwnd, DWORD messagePos)
+static int TabHitItem(HWND hwnd, POINT pt)
 {
-    POINT pt;
     JTabHitTestInfo ht;
     RECT rc;
     int item;
 
-    pt.x = (short)LOWORD(messagePos);
-    pt.y = (short)HIWORD(messagePos);
-    ScreenToClient(hwnd, &pt);
     ZeroMemory(&ht, sizeof(ht));
     ht.pt = pt;
     item = (int)SendMessageA(hwnd, TCM_HITTEST, 0, (LPARAM)&ht);
-    if (item < 0 || !(ht.flags & TCHT_ONITEM))
+    if (item < 0)
+        return -1;
+    if (!SendMessageA(hwnd, TCM_GETITEMRECT, item, (LPARAM)&rc) ||
+        !PtInRect(&rc, pt))
+        return -1;
+    return item;
+}
+
+static int TabCloseHit(HWND hwnd, POINT pt)
+{
+    RECT rc;
+    int item = TabHitItem(hwnd, pt);
+
+    if (item < 0)
         return -1;
     if (!SendMessageA(hwnd, TCM_GETITEMRECT, item, (LPARAM)&rc))
         return -1;
@@ -6829,16 +8009,84 @@ static int TabCloseHit(HWND hwnd, DWORD messagePos)
     return item;
 }
 
+static BOOL TabHitOnItem(HWND hwnd, POINT pt)
+{
+    return TabHitItem(hwnd, pt) >= 0;
+}
+
+static DWORD g_tabBlankClickTime = 0;
+static POINT g_tabBlankClickPt;
+
 static LRESULT CALLBACK TabSubclassProc(HWND hwnd, UINT msg,
                                         WPARAM wp, LPARAM lp)
 {
-    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) {
-        int closeItem = TabCloseHit(hwnd, GetMessagePos());
-        if (closeItem >= 0) {
-            if (msg == WM_LBUTTONUP)
+    /* The system tab control returns HTTRANSPARENT for the empty area to the
+       right of the last tab, so physical mouse clicks there go to the parent
+       window and never reach this subclass. Keep the whole tab strip hit-testable
+       so blank-area clicks and double-clicks are delivered here. */
+    if (msg == WM_NCHITTEST) {
+        POINT htPt;
+        RECT htRc;
+        htPt.x = (short)LOWORD(lp);
+        htPt.y = (short)HIWORD(lp);
+        ScreenToClient(hwnd, &htPt);
+        if (GetClientRect(hwnd, &htRc) && PtInRect(&htRc, htPt))
+            return HTCLIENT;
+        return CallWindowProcA(g_oldTabProc, hwnd, msg, wp, lp);
+    }
+
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+        msg == WM_LBUTTONDBLCLK) {
+        POINT pt;
+        pt.x = (short)LOWORD(lp);
+        pt.y = (short)HIWORD(lp);
+        if (msg == WM_LBUTTONUP) {
+            int closeItem = TabCloseHit(hwnd, pt);
+            if (closeItem >= 0)
                 CloseDoc(closeItem, TRUE);
-            return 0;
+            if (closeItem >= 0) return 0;
+        } else if (msg == WM_LBUTTONDOWN) {
+            if (TabCloseHit(hwnd, pt) >= 0)
+                return 0;
         }
+
+        if (!TabHitOnItem(hwnd, pt)) {
+            DWORD now = GetTickCount();
+            DWORD limit = (DWORD)GetDoubleClickTime();
+            int slop = 20;
+            BOOL dbl;
+            if (limit < 500) limit = 500;
+            limit += 200;
+            dbl = (msg == WM_LBUTTONDBLCLK) ||
+                (msg == WM_LBUTTONDOWN && g_tabBlankClickTime != 0 &&
+                 now - g_tabBlankClickTime <= limit &&
+                 abs(pt.x - (int)g_tabBlankClickPt.x) <= slop &&
+                 abs(pt.y - (int)g_tabBlankClickPt.y) <= slop);
+            if (msg == WM_LBUTTONDOWN) {
+                if (dbl) {
+                    g_tabBlankClickTime = 0;
+                    if (g_hMain)
+                        PostMessageA(g_hMain, WM_COMMAND,
+                                     ID_FILE_NEW_QUICK, 0);
+                    return 0;
+                }
+                if (g_tabBlankClickTime != 0 &&
+                    now - g_tabBlankClickTime > limit)
+                    g_tabBlankClickTime = 0;
+                g_tabBlankClickTime = now;
+                g_tabBlankClickPt = pt;
+            } else if (msg == WM_LBUTTONDBLCLK) {
+                g_tabBlankClickTime = 0;
+                if (g_hMain)
+                    PostMessageA(g_hMain, WM_COMMAND,
+                                 ID_FILE_NEW_QUICK, 0);
+                return 0;
+            }
+        } else {
+            g_tabBlankClickTime = 0;
+        }
+        if (msg == WM_LBUTTONDBLCLK)
+            return 0;
     }
 
     if (msg == WM_ERASEBKGND && g_statusBrush) {
@@ -6874,16 +8122,80 @@ static LRESULT CALLBACK TabSubclassProc(HWND hwnd, UINT msg,
     return CallWindowProcA(g_oldTabProc, hwnd, msg, wp, lp);
 }
 
+static char g_explorerTipAnsi[512];
+
+static BOOL ExplorerIconRectWindow(HWND hwnd, RECT *out)
+{
+    HMENU menu;
+    int count;
+    RECT itemRect, winRect;
+    int barH, btn, margin = 8, minLeft;
+
+    if (!hwnd || !out) return FALSE;
+    menu = GetMenu(hwnd);
+    if (!menu) return FALSE;
+    count = GetMenuItemCount(menu);
+    if (count <= 0) return FALSE;
+    if (!GetMenuItemRect(hwnd, menu, count - 1, &itemRect)) return FALSE;
+    if (!GetWindowRect(hwnd, &winRect)) return FALSE;
+    barH = itemRect.bottom - itemRect.top;
+    if (barH < 16) return FALSE;
+    btn = barH;
+    if (btn > 26) btn = 26;
+    if (btn < 18) btn = 18;
+    out->right = (winRect.right - winRect.left) - margin;
+    out->left = out->right - btn;
+    out->top = (itemRect.top - winRect.top) + (barH - btn) / 2;
+    out->bottom = out->top + btn;
+    minLeft = itemRect.right - winRect.left + 8;
+    if (out->left < minLeft) out->left = minLeft;
+    return out->right > out->left + 8;
+}
+
+static BOOL ExplorerIconRectScreen(HWND hwnd, RECT *out)
+{
+    RECT wr, winRect;
+
+    if (!ExplorerIconRectWindow(hwnd, &wr)) return FALSE;
+    if (out) {
+        if (!GetWindowRect(hwnd, &winRect)) return FALSE;
+        out->left = wr.left + winRect.left;
+        out->top = wr.top + winRect.top;
+        out->right = wr.right + winRect.left;
+        out->bottom = wr.bottom + winRect.top;
+    }
+    return TRUE;
+}
+
+static void DrawExplorerToggleGlyph(HDC dc, RECT *r, COLORREF fg)
+{
+    int cx = (r->left + r->right) / 2;
+    int cy = (r->top + r->bottom) / 2;
+    HPEN pen = CreatePen(PS_SOLID, 1, fg);
+    HPEN oldPen = (HPEN)SelectObject(dc, pen);
+    HBRUSH oldBrush = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
+
+    /* Sidebar glyph: rounded outline with a divider on the left, matching
+       the compact panel toggle used by common editors. */
+    RoundRect(dc, cx - 8, cy - 8, cx + 8, cy + 8, 6, 6);
+    MoveToEx(dc, cx - 3, cy - 7, NULL);
+    LineTo(dc, cx - 3, cy + 7);
+
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
 static void PaintMenuBarTrailing(HWND hwnd)
 {
     HMENU menu = GetMenu(hwnd);
     int count;
-    RECT itemRect, winRect, fillRect;
+    RECT itemRect, winRect, fillRect, btnRect;
     HDC dc;
     HBRUSH brush;
     BOOL ownBrush = FALSE;
 
-    if (!menu) return;
+    if (!hwnd || !menu) return;
     count = GetMenuItemCount(menu);
     if (count <= 0) return;
     if (!GetMenuItemRect(hwnd, menu, count - 1, &itemRect)) return;
@@ -6917,8 +8229,311 @@ static void PaintMenuBarTrailing(HWND hwnd)
         FillRect(dc, &lineRect, lineBrush);
         DeleteObject(lineBrush);
     }
+
+    if (ExplorerIconRectWindow(hwnd, &btnRect)) {
+        BOOL active = g_explorerVisible;
+        BOOL hover = g_explorerIconHot;
+        BOOL pressed = g_explorerIconPressed;
+        COLORREF bg = 0, fg = g_darkMode ? RGB(214, 214, 214)
+                                          : RGB(52, 52, 52);
+        BOOL drawBg = FALSE;
+
+        if (active) {
+            bg = pressed ? RGB(0, 95, 165)
+                         : (hover ? RGB(0, 108, 190) : RGB(0, 120, 212));
+            fg = RGB(255, 255, 255);
+            drawBg = TRUE;
+        } else if (hover || pressed) {
+            bg = pressed ? (g_darkMode ? RGB(76, 76, 80) : RGB(212, 212, 212))
+                         : (g_darkMode ? RGB(62, 62, 66) : RGB(228, 228, 228));
+            drawBg = TRUE;
+        }
+        if (drawBg) {
+            HBRUSH b = CreateSolidBrush(bg);
+            HPEN p = CreatePen(PS_SOLID, 1, bg);
+            HBRUSH ob = (HBRUSH)SelectObject(dc, b);
+            HPEN op = (HPEN)SelectObject(dc, p);
+            RoundRect(dc, btnRect.left, btnRect.top,
+                      btnRect.right, btnRect.bottom, 6, 6);
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            DeleteObject(b);
+            DeleteObject(p);
+        }
+        DrawExplorerToggleGlyph(dc, &btnRect, fg);
+    }
+
     ReleaseDC(hwnd, dc);
     if (ownBrush) DeleteObject(brush);
+}
+
+static void UpdateExplorerTooltipText(void)
+{
+    const char *text = Tr("explorer.toggle_tip",
+                          "Show / hide Explorer (Ctrl+B)");
+    WCHAR *wide = Utf8ToWideAlloc(text, -1);
+    g_explorerTipAnsi[0] = '\0';
+    if (wide) {
+        if (!WideCharToMultiByte(CP_ACP, 0, wide, -1, g_explorerTipAnsi,
+                                 sizeof(g_explorerTipAnsi), NULL, NULL)) {
+            lstrcpynA(g_explorerTipAnsi, text, sizeof(g_explorerTipAnsi));
+        }
+        free(wide);
+    } else {
+        lstrcpynA(g_explorerTipAnsi, text, sizeof(g_explorerTipAnsi));
+    }
+    if (g_hExplorerTip) {
+        TOOLINFOA ti;
+        ZeroMemory(&ti, sizeof(ti));
+        ti.cbSize = sizeof(ti);
+        ti.hwnd = g_hMain;
+        ti.uId = 1;
+        ti.lpszText = g_explorerTipAnsi;
+        SendMessageA(g_hExplorerTip, TTM_UPDATETIPTEXTA, 0, (LPARAM)&ti);
+    }
+}
+
+static void UpdateExplorerTooltipRect(void)
+{
+    TOOLINFOA ti;
+    RECT r;
+
+    if (!g_hExplorerTip || !g_hMain) return;
+    if (!ExplorerIconRectScreen(g_hMain, &r)) return;
+    {
+        POINT pts[2];
+        pts[0].x = r.left; pts[0].y = r.top;
+        pts[1].x = r.right; pts[1].y = r.bottom;
+        ScreenToClient(g_hMain, &pts[0]);
+        ScreenToClient(g_hMain, &pts[1]);
+        r.left = pts[0].x; r.top = pts[0].y;
+        r.right = pts[1].x; r.bottom = pts[1].y;
+    }
+    ZeroMemory(&ti, sizeof(ti));
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = g_hMain;
+    ti.uId = 1;
+    ti.rect = r;
+    SendMessageA(g_hExplorerTip, TTM_NEWTOOLRECTA, 0, (LPARAM)&ti);
+}
+
+static void EnsureExplorerTooltip(void)
+{
+    TOOLINFOA ti;
+    RECT r;
+
+    if (g_hExplorerTip || !g_hMain) return;
+    g_hExplorerTip = CreateWindowExA(WS_EX_TOPMOST, TOOLTIPS_CLASSA, NULL,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        0, 0, 0, 0, g_hMain, NULL, g_hInst, NULL);
+    if (!g_hExplorerTip) return;
+    SendMessageA(g_hExplorerTip, TTM_SETDELAYTIME, TTDT_INITIAL, 500);
+    SendMessageA(g_hExplorerTip, TTM_SETMAXTIPWIDTH, 0, 360);
+    if (!ExplorerIconRectScreen(g_hMain, &r)) {
+        r.left = r.top = 0;
+        r.right = r.bottom = 0;
+    }
+    {
+        POINT pts[2];
+        pts[0].x = r.left; pts[0].y = r.top;
+        pts[1].x = r.right; pts[1].y = r.bottom;
+        ScreenToClient(g_hMain, &pts[0]);
+        ScreenToClient(g_hMain, &pts[1]);
+        r.left = pts[0].x; r.top = pts[0].y;
+        r.right = pts[1].x; r.bottom = pts[1].y;
+    }
+    ZeroMemory(&ti, sizeof(ti));
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_SUBCLASS | TTF_TRANSPARENT;
+    ti.hwnd = g_hMain;
+    ti.uId = 1;
+    ti.rect = r;
+    ti.lpszText = g_explorerTipAnsi;
+    SendMessageA(g_hExplorerTip, TTM_ADDTOOLA, 0, (LPARAM)&ti);
+}
+
+static void ExplorerLocateActive(void)
+{
+    char target[MAX_PATH];
+    Doc *d;
+
+    if (!g_hExplorer) return;
+    target[0] = '\0';
+    d = ActiveDoc();
+    if (d && d->path[0]) {
+        lstrcpynA(target, d->path, sizeof(target));
+    } else if (g_lastWorkDir[0]) {
+        lstrcpynA(target, g_lastWorkDir, sizeof(target));
+    } else if (g_exeDir[0]) {
+        lstrcpynA(target, g_exeDir, sizeof(target));
+    } else {
+        GetCurrentDirectoryA(MAX_PATH, target);
+    }
+    if (target[0])
+        ExplorerLocate(g_hExplorer, target);
+    else
+        ExplorerRefresh(g_hExplorer);
+}
+
+static void UpdateExplorerChrome(void)
+{
+    if (g_hExplorer) {
+        ExplorerSetText(g_hExplorer,
+                        Tr("explorer.title", "Explorer"),
+                        Tr("explorer.locate", "Locate"),
+                        Tr("explorer.locate_tip", "Locate current file"));
+    }
+    UpdateExplorerTooltipText();
+    UpdateExplorerTooltipRect();
+    if (g_hMain && IsWindow(g_hMain))
+        PaintMenuBarTrailing(g_hMain);
+}
+
+static void ToggleExplorer(void)
+{
+    if (!g_hExplorer) return;
+    g_explorerVisible = !g_explorerVisible;
+    IniWrite("Explorer", "Visible", g_explorerVisible ? "1" : "0");
+    if (g_explorerVisible) {
+        if (!g_explorerLocatedOnce) {
+            g_explorerLocatedOnce = TRUE;
+            ExplorerLocateActive();
+        }
+        ExplorerRefresh(g_hExplorer);
+    } else if (GetFocus() == g_hExplorer) {
+        Doc *d = ActiveDoc();
+        if (d && d->edit) SetFocus(d->edit);
+    }
+    Layout();
+    if (g_hMain) {
+        InvalidateRect(g_hMain, NULL, TRUE);
+        UpdateWindow(g_hMain);
+        PaintMenuBarTrailing(g_hMain);
+    }
+}
+
+static void ExplorerOpenCb(const char *path)
+{
+    if (path && path[0]) OpenPath(path);
+}
+
+static void ExplorerLocateCb(void)
+{
+    if (!g_hExplorer) return;
+    ExplorerLocateActive();
+    SetFocus(g_hExplorer);
+}
+
+static BOOL ExplorerDropCb(const char *path, int screenX, int screenY)
+{
+    const char *list[1];
+    if (!path || !path[0]) return FALSE;
+    if (!PointInOutputPanelScreen(screenX, screenY)) return FALSE;
+    list[0] = path;
+    return TerminalDropHandle(list, 1);
+}
+
+static LRESULT CALLBACK ExplorerSplitProc(HWND hwnd, UINT msg, WPARAM wp,
+                                          LPARAM lp)
+{
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        RECT rc, line;
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (dc) {
+            HBRUSH bg = CreateSolidBrush(g_darkMode ? RGB(37, 37, 38)
+                                                    : RGB(243, 244, 246));
+            HBRUSH ln;
+            GetClientRect(hwnd, &rc);
+            FillRect(dc, &rc, bg);
+            DeleteObject(bg);
+            ln = CreateSolidBrush(g_draggingExplorerSplit ? RGB(0, 120, 212)
+                : (g_darkMode ? RGB(60, 60, 60) : RGB(218, 220, 224)));
+            line.left = 2;
+            line.top = 0;
+            line.right = 3;
+            line.bottom = rc.bottom;
+            FillRect(dc, &line, ln);
+            DeleteObject(ln);
+            EndPaint(hwnd, &ps);
+        }
+        return 0;
+    }
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            SetCursor(LoadCursor(NULL, IDC_SIZEWE));
+            return TRUE;
+        }
+        break;
+    case WM_LBUTTONDOWN: {
+        POINT pt;
+        RECT sr;
+        GetCursorPos(&pt);
+        GetWindowRect(hwnd, &sr);
+        g_draggingExplorerSplit = TRUE;
+        g_splitDragOffset = pt.x - sr.left;
+        SetCapture(hwnd);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (g_draggingExplorerSplit && g_hMain) {
+            POINT pt;
+            RECT rc;
+            int sidebarW, maxSide;
+            GetCursorPos(&pt);
+            ScreenToClient(g_hMain, &pt);
+            GetClientRect(g_hMain, &rc);
+            maxSide = ExplorerMaxWidth(rc.right);
+            sidebarW = pt.x - g_splitDragOffset;
+            if (sidebarW < EXPLORER_MIN_W) sidebarW = EXPLORER_MIN_W;
+            if (sidebarW > maxSide) sidebarW = maxSide;
+            if (sidebarW != g_explorerWidth) {
+                g_explorerWidth = sidebarW;
+                Layout();
+                if (g_hExplorerSplit)
+                    InvalidateRect(g_hExplorerSplit, NULL, FALSE);
+            }
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (g_draggingExplorerSplit) {
+            g_draggingExplorerSplit = FALSE;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            {
+                char buf[32];
+                wsprintfA(buf, "%d", g_explorerWidth);
+                IniWrite("Explorer", "Width", buf);
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (g_draggingExplorerSplit) {
+            g_draggingExplorerSplit = FALSE;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static BOOL EnsureExplorerSplitClass(HINSTANCE hInst)
+{
+    WNDCLASSA wc;
+    if (g_splitClassRegistered) return TRUE;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = ExplorerSplitProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = "JDEditExplorerSplit";
+    g_splitClassRegistered = RegisterClassA(&wc) != 0;
+    return g_splitClassRegistered;
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -6941,6 +8556,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_fontSize = DefaultEditorFontSize();
         }
         g_monoFont = MakeEditorFont(g_fontSize);
+        Highlight_SetFont(g_fontFace, g_fontSize);
         RunnerInit(&g_runner);
         ApplyMainMenu();
 
@@ -6981,23 +8597,158 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_hPreview = MDPreviewCreate(g_hInst, hwnd, IDC_PREVIEW);
         SendMessageA(g_hPreview, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
 
+        ExplorerRegister(g_hInst);
+        EnsureExplorerSplitClass(g_hInst);
+        g_hExplorer = ExplorerCreate(hwnd, g_hInst, IDC_EXPLORER);
+        if (g_hExplorer) {
+            ExplorerSetFont(g_hExplorer, g_uiFont);
+            ExplorerSetTheme(g_hExplorer, g_darkMode);
+            ExplorerSetCallbacks(g_hExplorer, ExplorerOpenCb,
+                                 ExplorerLocateCb);
+            ExplorerSetDropCallback(g_hExplorer, ExplorerDropCb);
+        }
+        g_hExplorerSplit = CreateWindowExA(0, "JDEditExplorerSplit", "",
+            WS_CHILD | WS_CLIPSIBLINGS, 0, 0, EXPLORER_SPLIT_W, 100,
+            hwnd, NULL, g_hInst, NULL);
+
         RefreshOutputChrome();
+        UpdateExplorerChrome();
         ApplyTheme();
+        EnsureExplorerTooltip();
         {
             typedef void (WINAPI *DragAcceptFilesFn)(HWND, BOOL);
             HMODULE shell32 = LoadLibraryA("shell32.dll");
             DragAcceptFilesFn dragAccept = shell32
                 ? (DragAcceptFilesFn)GetProcAddress(shell32, "DragAcceptFiles")
                 : NULL;
-            if (dragAccept) dragAccept(hwnd, TRUE);
+            if (dragAccept) {
+                dragAccept(hwnd, TRUE);
+                if (g_outEdit) {
+                    dragAccept(g_outEdit, TRUE);
+                    g_termOldProc = (WNDPROC)SetWindowLongA(
+                        g_outEdit, GWL_WNDPROC, (LONG)TerminalSubclassProc);
+                }
+            }
+            if (shell32) FreeLibrary(shell32);
         }
         SetTimer(hwnd, 1, 120, NULL);
         return 0;
     }
 
+    case WM_NCHITTEST: {
+        RECT r;
+        POINT pt;
+        LRESULT hit = DefWindowProcA(hwnd, msg, wp, lp);
+        if (ExplorerIconRectScreen(hwnd, &r)) {
+            pt.x = (short)LOWORD(lp);
+            pt.y = (short)HIWORD(lp);
+            if (PtInRect(&r, pt) || g_explorerIconPressed)
+                return HTCLIENT;
+        }
+        return hit;
+    }
+
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            POINT pt;
+            RECT r;
+            GetCursorPos(&pt);
+            if (ExplorerIconRectScreen(hwnd, &r) && PtInRect(&r, pt)) {
+                SetCursor(LoadCursor(NULL, IDC_HAND));
+                return TRUE;
+            }
+        }
+        return DefWindowProcA(hwnd, msg, wp, lp);
+
+    case WM_MOUSEMOVE: {
+        POINT pt;
+        RECT r;
+        BOOL hot;
+        TRACKMOUSEEVENT tme;
+
+        GetCursorPos(&pt);
+        hot = ExplorerIconRectScreen(hwnd, &r) && PtInRect(&r, pt);
+        if (hot != g_explorerIconHot) {
+            g_explorerIconHot = hot;
+            PaintMenuBarTrailing(hwnd);
+        }
+        if (hot) {
+            ZeroMemory(&tme, sizeof(tme));
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+        }
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        if (g_explorerIconHot && !g_explorerIconPressed) {
+            g_explorerIconHot = FALSE;
+            PaintMenuBarTrailing(hwnd);
+        }
+        return 0;
+
+    case WM_LBUTTONDOWN: {
+        POINT pt;
+        RECT r;
+        GetCursorPos(&pt);
+        if (ExplorerIconRectScreen(hwnd, &r) && PtInRect(&r, pt)) {
+            g_explorerIconHot = TRUE;
+            g_explorerIconPressed = TRUE;
+            SetCapture(hwnd);
+            PaintMenuBarTrailing(hwnd);
+            return 0;
+        }
+        return DefWindowProcA(hwnd, msg, wp, lp);
+    }
+
+    case WM_LBUTTONUP:
+        if (g_explorerIconPressed) {
+            POINT pt;
+            RECT r;
+            BOOL inside;
+            GetCursorPos(&pt);
+            inside = ExplorerIconRectScreen(hwnd, &r) &&
+                     PtInRect(&r, pt);
+            g_explorerIconPressed = FALSE;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (inside)
+                ToggleExplorer();
+            else
+                PaintMenuBarTrailing(hwnd);
+            return 0;
+        }
+        return DefWindowProcA(hwnd, msg, wp, lp);
+
+    case WM_CAPTURECHANGED:
+        if (g_explorerIconPressed) {
+            g_explorerIconPressed = FALSE;
+            PaintMenuBarTrailing(hwnd);
+        }
+        return 0;
+
+    case WM_NCMOUSEMOVE:
+    case WM_NCLBUTTONDOWN:
+        if (g_explorerIconHot && !g_explorerIconPressed) {
+            g_explorerIconHot = FALSE;
+            PaintMenuBarTrailing(hwnd);
+        }
+        return DefWindowProcA(hwnd, msg, wp, lp);
+
     case WM_ACTIVATE:
-        if (LOWORD(wp) != WA_INACTIVE)
+        if (LOWORD(wp) == WA_INACTIVE) {
+            if (g_explorerIconPressed) {
+                g_explorerIconPressed = FALSE;
+                if (GetCapture() == hwnd) ReleaseCapture();
+            }
+            if (g_explorerIconHot) {
+                g_explorerIconHot = FALSE;
+                PaintMenuBarTrailing(hwnd);
+            }
+        } else {
             SetTimer(hwnd, 3, 60, NULL);
+        }
         return DefWindowProcA(hwnd, msg, wp, lp);
 
     case WM_SIZE:
@@ -7009,6 +8760,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             SetTimer(hwnd, 3, 60, NULL);
         }
+        PaintMenuBarTrailing(hwnd);
         return 0;
 
     case WM_MOVE:
@@ -7020,16 +8772,46 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_DROPFILES: {
         typedef UINT (WINAPI *DragQueryFileAFn)(HANDLE, UINT, LPSTR, UINT);
+        typedef BOOL (WINAPI *DragQueryPointFn)(HANDLE, POINT *);
         typedef void (WINAPI *DragFinishFn)(HANDLE);
         HMODULE shell32 = LoadLibraryA("shell32.dll");
         DragQueryFileAFn queryFile = shell32
             ? (DragQueryFileAFn)GetProcAddress(shell32, "DragQueryFileA") : NULL;
+        DragQueryPointFn queryPoint = shell32
+            ? (DragQueryPointFn)GetProcAddress(shell32, "DragQueryPoint") : NULL;
         DragFinishFn finish = shell32
             ? (DragFinishFn)GetProcAddress(shell32, "DragFinish") : NULL;
         HANDLE drop = (HANDLE)wp;
         UINT count = queryFile ? queryFile(drop, 0xFFFFFFFF, NULL, 0) : 0;
         UINT i;
         int binaryCount = 0;
+
+        if (g_outputVisible && queryPoint) {
+            POINT dropPt;
+            dropPt.x = 0;
+            dropPt.y = 0;
+            if (queryPoint(drop, &dropPt)) {
+                ClientToScreen(hwnd, &dropPt);
+                if (PointInOutputPanelScreen(dropPt.x, dropPt.y)) {
+                    char storage[32][MAX_PATH];
+                    const char *list[32];
+                    int n = 0;
+                    for (i = 0; i < count && n < 32; ++i) {
+                        storage[n][0] = '\0';
+                        if (!queryFile ||
+                            queryFile(drop, i, storage[n], MAX_PATH) == 0)
+                            continue;
+                        list[n] = storage[n];
+                        ++n;
+                    }
+                    if (n > 0) TerminalDropHandle(list, n);
+                    if (finish) finish(drop);
+                    if (shell32) FreeLibrary(shell32);
+                    return 0;
+                }
+            }
+        }
+
         if (queryFile) {
             for (i = 0; i < count; ++i) {
                 char path[MAX_PATH];
@@ -7054,6 +8836,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 APP_NAME, MB_OK | MB_ICONWARNING);
         }
         if (finish) finish(drop);
+        if (shell32) FreeLibrary(shell32);
         return 0;
     }
 
@@ -7364,29 +9147,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
             }
             return 0;
-        case ID_RUN_STOP: RunnerStop(&g_runner); return 0;
-        case ID_RUN_OUTPUT + 10: ClearOutput(); return 0;
-        case ID_RUN_OUTPUT + 11: ShowOutput(FALSE); return 0;
-
-        case ID_FILE_NEW: NewDoc(NULL); return 0;
-        case ID_FILE_NEW_MD: {
-            int idx = NewDoc(NULL);
-            if (idx >= 0) {
-                g_docs[idx].markdownMode = TRUE;
-                lstrcpynA(g_docs[idx].name, "new-markdown.md",
-                          sizeof(g_docs[idx].name));
-                EditorSetTextUtf8(g_docs[idx].edit, MDDefaultTemplate());
-                g_docs[idx].textLenDirty = TRUE;
-                g_docs[idx].editSignature = EditorSignature(g_docs[idx].edit);
-                g_docs[idx].mdDirty = TRUE;
-                g_docs[idx].modified = TRUE;
-                g_docs[idx].lastEditTick = GetTickCount();
-                RefreshTab(idx);
-                UpdateTitle();
-                ShowDoc(idx);
+        case ID_RUN_STOP: {
+            if (RunnerIsRunning(&g_runner)) {
+                RunnerInterrupt(&g_runner);
+                if (RunnerIsRunning(&g_runner))
+                    SetTimer(g_hMain, 2, 80, NULL);
             }
             return 0;
         }
+        case ID_RUN_OUTPUT + 10: ClearOutput(); return 0;
+        case ID_RUN_OUTPUT + 11: ShowOutput(FALSE); return 0;
+
+        case ID_FILE_NEW: CreateNewDocumentFromDialog(); return 0;
+        case ID_FILE_NEW_QUICK:
+            if (g_docCount < MAX_DOCS) {
+                NewDoc(NULL);
+                if (ActiveDoc() && ActiveDoc()->edit)
+                    SetFocus(ActiveDoc()->edit);
+            }
+            return 0;
         case ID_FILE_OPEN: OpenFileDialog(); return 0;
         case ID_FILE_SAVE:
             if (d) {
@@ -7500,7 +9279,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         case ID_EDIT_WORD_WRAP: {
             Doc *wrapDoc = ActiveDoc();
-            if (wrapDoc && PathAllowsWrap(wrapDoc->path)) {
+            if (wrapDoc && PathAllowsWrap(DocSourceName(wrapDoc))) {
                 ApplyWordWrap(!g_wordWrap);
                 ApplyMainMenu();
             }
@@ -7525,6 +9304,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                      g_contextMenu ? "1" : "0");
             ApplyContextMenuRegistration(g_contextMenu);
             ApplyMainMenu();
+            return 0;
+        case ID_VIEW_EXPLORER:
+            ToggleExplorer();
             return 0;
 
         case ID_GIT_CLONE: GitClonePrompt(); return 0;
@@ -7555,8 +9337,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             Doc *active = ActiveDoc();
             SyncActiveDocChange(g_active);
             if (g_findVisible && g_findStale) {
-                g_findStale = FALSE;
-                FindRefresh(FALSE);
+                Doc *fd = ActiveDoc();
+                if (!fd || !fd->edit || !EditorImeComposing(fd->edit)) {
+                    g_findStale = FALSE;
+                    FindRefresh(FALSE);
+                }
             }
             UpdateStatus();
             if (active && !active->largeMode && active->historyDirty &&
@@ -7605,14 +9390,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             RepairActiveEditorScroll();
         } else if (wp == 4) {
             Doc *active = ActiveDoc();
+            if (active && active->edit && !active->largeMode &&
+                Highlight_IsCodePath(DocSourceName(active)) &&
+                EditorImeComposing(active->edit)) {
+                /* Never change selection/character formats while an IME
+                   candidate is open: doing so commits raw pinyin letters and
+                   breaks Chinese input. Keep the pending timer alive and try
+                   again shortly after the composition finishes. */
+                SetTimer(hwnd, 4, 80, NULL);
+                return 0;
+            }
+            g_editHighlightPending = FALSE;
             KillTimer(hwnd, 4);
-            if (active && active->edit && !active->largeMode)
-                ApplyEditorHighlight(active->edit, active->path, g_darkMode);
+            if (active && active->edit && !active->largeMode &&
+                Highlight_IsCodePath(DocSourceName(active)))
+                ApplyEditorHighlightRefresh(active->edit,
+                                            DocSourceName(active),
+                                            g_darkMode);
         } else if (wp == 5) {
             Doc *active = ActiveDoc();
             KillTimer(hwnd, 5);
-            if (active && active->edit && !active->largeMode)
-                ApplyEditorHighlightView(active->edit, active->path,
+            if (active && active->edit && !active->largeMode &&
+                Highlight_IsCodePath(DocSourceName(active)) &&
+                !EditorImeComposing(active->edit))
+                ApplyEditorHighlightView(active->edit, DocSourceName(active),
                                          g_darkMode);
         }
         return 0;
@@ -7685,7 +9486,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static HACCEL BuildAccelerators(void)
 {
-    ACCEL a[17];
+    ACCEL a[18];
     ZeroMemory(a, sizeof(a));
     a[0].fVirt = FCONTROL | FVIRTKEY; a[0].key = 'N'; a[0].cmd = ID_FILE_NEW;
     a[1].fVirt = FCONTROL | FVIRTKEY; a[1].key = 'O'; a[1].cmd = ID_FILE_OPEN;
@@ -7709,7 +9510,9 @@ static HACCEL BuildAccelerators(void)
     a[15].fVirt = FVIRTKEY; a[15].key = VK_F3; a[15].cmd = ID_FIND_NEXT;
     a[16].fVirt = FSHIFT | FVIRTKEY; a[16].key = VK_F3;
     a[16].cmd = ID_FIND_PREV;
-    return CreateAcceleratorTableA(a, 17);
+    a[17].fVirt = FCONTROL | FVIRTKEY; a[17].key = 'B';
+    a[17].cmd = ID_VIEW_EXPLORER;
+    return CreateAcceleratorTableA(a, 18);
 }
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
@@ -7734,9 +9537,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     IniWrite("Language", "Current", I18n_CurrentLanguage());
     if (g_contextMenu) ApplyContextMenuRegistration(TRUE);
 
-    g_icon = CreateIconFromResourceEx((PBYTE)JDEditIconData,
-                                      sizeof(JDEditIconData), TRUE,
-                                      0x00030000, 32, 32, 0);
+    g_icon = LoadIconA(hInst, MAKEINTRESOURCEA(1));
     g_appBrush = CreateSolidBrush(RGB(249, 249, 249));
 
     ZeroMemory(&wc, sizeof(wc));
@@ -7793,6 +9594,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     }
     if (g_docCount == 0)
         NewDoc(NULL);
+    if (g_explorerVisible && g_hExplorer) {
+        g_explorerLocatedOnce = TRUE;
+        ExplorerLocateActive();
+        Layout();
+    }
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         /* The terminal control owns its keyboard input: bypass the main
@@ -7824,6 +9630,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
             continue;
         }
 
+        /* F5 refreshes the focused explorer tree instead of running the file. */
+        if (msg.hwnd == g_hExplorer && msg.message == WM_KEYDOWN &&
+            msg.wParam == VK_F5) {
+            DispatchMessageW(&msg);
+            continue;
+        }
+
         if (g_accel && TranslateAcceleratorW(hwnd, g_accel, &msg)) continue;
         if (IsDialogMessageW(hwnd, &msg)) continue;
         TranslateMessage(&msg);
@@ -7831,3 +9644,4 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     }
     return (int)msg.wParam;
 }
+

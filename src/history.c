@@ -12,8 +12,7 @@ static char g_metaDir[MAX_PATH];
 static char g_childDir[MAX_PATH];
 static char g_pathIni[MAX_PATH];
 
-static void HashPrefixDir(char *out, DWORD size, const char *base,
-                          const char *hash)
+static void HashPrefixDir(char *out, const char *base, const char *hash)
 {
     char prefix[3];
     prefix[0] = hash && hash[0] ? hash[0] : '_';
@@ -21,6 +20,46 @@ static void HashPrefixDir(char *out, DWORD size, const char *base,
     prefix[2] = '\0';
     wsprintfA(out, "%s\\%s", base, prefix);
     JEnsureDirectory(out);
+    JHidePath(out, FALSE);
+}
+
+static void ProtectHistoryTree(const char *path)
+{
+    char pattern[MAX_PATH];
+    char child[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE hFind;
+    DWORD attrs;
+
+    if (!path || !path[0]) return;
+    attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    JHidePath(path, FALSE);
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
+    if (attrs & 0x00000400) return;
+    wsprintfA(pattern, "%s\\*", path);
+    hFind = FindFirstFileA(pattern, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 ||
+            strcmp(fd.cFileName, "..") == 0) continue;
+        wsprintfA(child, "%s\\%s", path, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            ProtectHistoryTree(child);
+        else
+            JHidePath(child, TRUE);
+    } while (FindNextFileA(hFind, &fd));
+    FindClose(hFind);
+}
+
+static void UnlockHistoryFile(const char *path)
+{
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
+        attrs &= ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL);
+        if (attrs == 0) attrs = FILE_ATTRIBUTE_NORMAL;
+        SetFileAttributesA(path, attrs);
+    }
 }
 
 void HistInit(const char *cacheDir)
@@ -35,14 +74,11 @@ void HistInit(const char *cacheDir)
     JEnsureDirectory(g_objDir);
     JEnsureDirectory(g_metaDir);
     JEnsureDirectory(g_childDir);
-}
-
-void HistReset(void)
-{
-    JDeleteDirectoryContents(g_objDir);
-    JDeleteDirectoryContents(g_metaDir);
-    JDeleteDirectoryContents(g_childDir);
-    DeleteFileA(g_pathIni);
+    JHideDirectoryTree(g_root);
+    ProtectHistoryTree(g_objDir);
+    ProtectHistoryTree(g_metaDir);
+    ProtectHistoryTree(g_childDir);
+    JHidePath(g_pathIni, TRUE);
 }
 
 BOOL HistHashData(const unsigned char *data, DWORD size,
@@ -57,7 +93,7 @@ BOOL HistBlobPath(const char *hash, char *out, DWORD outSize)
 {
     char dir[MAX_PATH];
     if (!hash || !out || outSize == 0 || strlen(hash) != JHASH_LEN) return FALSE;
-    HashPrefixDir(dir, sizeof(dir), g_objDir, hash);
+    HashPrefixDir(dir, g_objDir, hash);
     wsprintfA(out, "%s\\%s.bin", dir, hash);
     return TRUE;
 }
@@ -66,12 +102,12 @@ BOOL HistMetaPath(const char *hash, char *out, DWORD outSize)
 {
     char dir[MAX_PATH];
     if (!hash || !out || outSize == 0 || strlen(hash) != JHASH_LEN) return FALSE;
-    HashPrefixDir(dir, sizeof(dir), g_metaDir, hash);
+    HashPrefixDir(dir, g_metaDir, hash);
     wsprintfA(out, "%s\\%s.txt", dir, hash);
     return TRUE;
 }
 
-static BOOL ChildPath(const char *parent, char *out, DWORD outSize)
+static BOOL ChildPath(const char *parent, char *out)
 {
     if (!parent || !parent[0] || strlen(parent) != JHASH_LEN || !out)
         return FALSE;
@@ -152,7 +188,7 @@ static void AppendChild(const char *parent, const char *child)
     char line[JHASH_LEN + 4];
     DWORD written;
 
-    if (!ChildPath(parent, path, sizeof(path))) return;
+    if (!ChildPath(parent, path)) return;
 
     /* Avoid duplicate last line. */
     {
@@ -168,12 +204,14 @@ static void AppendChild(const char *parent, const char *child)
         }
     }
 
+    UnlockHistoryFile(path);
     h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL,
                     OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
     wsprintfA(line, "%s\r\n", child);
     WriteFile(h, line, (DWORD)strlen(line), &written, NULL);
     CloseHandle(h);
+    JHidePath(path, TRUE);
 }
 
 BOOL HistCommit(const unsigned char *data, DWORD size,
@@ -196,6 +234,7 @@ BOOL HistCommit(const unsigned char *data, DWORD size,
 
     if (!blobExisted && !JWriteFileBytes(blobPath, data, size))
         return FALSE;
+    JHidePath(blobPath, TRUE);
 
     if (!metaExisted) {
         ZeroMemory(&info, sizeof(info));
@@ -221,6 +260,7 @@ BOOL HistCommit(const unsigned char *data, DWORD size,
                   info.encoding, info.eol, info.path);
         bodyLen = (DWORD)strlen(body);
         JWriteFileBytes(metaPath, (const unsigned char *)body, bodyLen);
+        JHidePath(metaPath, TRUE);
 
         if (info.parent[0] && strcmp(info.parent, hash) != 0)
             AppendChild(info.parent, hash);
@@ -245,12 +285,11 @@ BOOL HistLastChild(const char *parent, char out[JHASH_LEN + 1])
     char path[MAX_PATH];
     unsigned char *data = NULL;
     char *p, *last = NULL;
-    DWORD size;
     size_t n;
 
     if (out) out[0] = '\0';
-    if (!ChildPath(parent, path, sizeof(path)) || !out) return FALSE;
-    size = JReadFileBytes(path, &data);
+    if (!ChildPath(parent, path) || !out) return FALSE;
+    JReadFileBytes(path, &data);
     if (!data) return FALSE;
 
     p = (char *)data;
@@ -295,7 +334,11 @@ BOOL HistSetPathHead(const char *path, const char *hash)
     char key[JHASH_LEN + 1];
     if (!path || !path[0] || !hash) return FALSE;
     PathKey(path, key);
-    return WritePrivateProfileStringA("Paths", key, hash, g_pathIni) != 0;
+    UnlockHistoryFile(g_pathIni);
+    if (!WritePrivateProfileStringA("Paths", key, hash, g_pathIni))
+        return FALSE;
+    JHidePath(g_pathIni, TRUE);
+    return TRUE;
 }
 
 BOOL HistGetPathHead(const char *path, char out[JHASH_LEN + 1])

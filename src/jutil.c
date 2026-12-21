@@ -712,6 +712,52 @@ BOOL JDeleteDirectoryContents(const char *path)
     return allOk;
 }
 
+void JHidePath(const char *path, BOOL readOnly)
+{
+    DWORD attrs;
+
+    if (!path || !path[0]) return;
+    attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    attrs &= ~FILE_ATTRIBUTE_NORMAL;
+    attrs |= FILE_ATTRIBUTE_HIDDEN;
+    if (readOnly)
+        attrs |= FILE_ATTRIBUTE_READONLY;
+    SetFileAttributesA(path, attrs);
+}
+
+void JHideDirectoryTree(const char *path)
+{
+    char pattern[MAX_PATH];
+    char child[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE hFind;
+    DWORD attrs;
+
+    if (!path || !path[0]) return;
+    attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    JHidePath(path, FALSE);
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
+    if (attrs & 0x00000400) return; /* FILE_ATTRIBUTE_REPARSE_POINT */
+
+    wsprintfA(pattern, "%s\\*", path);
+    hFind = FindFirstFileA(pattern, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 ||
+            strcmp(fd.cFileName, "..") == 0) {
+            continue;
+        }
+        wsprintfA(child, "%s\\%s", path, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            JHideDirectoryTree(child);
+        else
+            JHidePath(child, FALSE);
+    } while (FindNextFileA(hFind, &fd));
+    FindClose(hFind);
+}
+
 void JQuoteIfNeeded(char *out, DWORD outSize, const char *value)
 {
     BOOL hasSpace = FALSE;

@@ -39,6 +39,8 @@ void JEnsureDefaultExtension(char *path, DWORD size, const char *defExt);
 void JBaseName(const char *path, char *out, int outSize);
 BOOL JEnsureDirectory(const char *path);
 BOOL JDeleteDirectoryContents(const char *path);
+void JHidePath(const char *path, BOOL readOnly);
+void JHideDirectoryTree(const char *path);
 void JQuoteIfNeeded(char *out, DWORD outSize, const char *value);
 
 #ifdef __cplusplus

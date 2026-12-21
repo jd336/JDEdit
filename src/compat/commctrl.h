@@ -63,6 +63,31 @@ typedef struct tagTCITEMA {
     LPARAM lParam;
 } TCITEMA, *LPTCITEMA;
 
+/* Tooltip subset used by the custom non-client menu-bar toggle button. */
+#define TOOLTIPS_CLASSA "tooltips_class32"
+#define TTS_ALWAYSTIP 0x00000001
+#define TTS_NOPREFIX 0x00000002
+#define TTF_SUBCLASS 0x00000010
+#define TTF_TRANSPARENT 0x00000100
+#define TTM_FIRST 0x0400
+#define TTM_SETDELAYTIME (TTM_FIRST + 3)
+#define TTM_ADDTOOLA (TTM_FIRST + 4)
+#define TTM_NEWTOOLRECTA (TTM_FIRST + 6)
+#define TTM_UPDATETIPTEXTA (TTM_FIRST + 12)
+#define TTM_SETMAXTIPWIDTH (TTM_FIRST + 24)
+#define TTDT_INITIAL 3
+
+typedef struct tagTOOLINFOA {
+    UINT cbSize;
+    UINT uFlags;
+    HWND hwnd;
+    UINT_PTR uId;
+    RECT rect;
+    HINSTANCE hinst;
+    LPSTR lpszText;
+    LPARAM lParam;
+} TOOLINFOA, *LPTOOLINFOA;
+
 WINAPI void InitCommonControls(void);
 
 #pragma pack(pop)

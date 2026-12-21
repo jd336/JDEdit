@@ -1,0 +1,16 @@
+[language]
+name=CSS
+extensions=css
+line_comment=
+block_start=/*
+block_end=*/
+string_quote="
+char_quote='
+preprocessor=
+markup=0
+
+[keywords]
+important inherit initial unset none auto flex grid block inline relative absolute fixed sticky
+
+[types]
+color background border outline margin padding display position font width height top right bottom left opacity z-index transition transform animation box-shadow text-align line-height font-size font-weight align-items justify-content gap

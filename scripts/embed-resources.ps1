@@ -7,83 +7,8 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $ManifestFile) { $ManifestFile = Join-Path $root "assets\jdeedit.manifest" }
 $IcoPath = Join-Path $root "assets\jdeedit.ico"
-$HeaderPath = Join-Path $root "src\icon_data.h"
 
 Add-Type -AssemblyName System.Drawing
-
-function New-RoundedRectanglePath {
-    param([float]$X, [float]$Y, [float]$Width, [float]$Height, [float]$Radius)
-
-    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $d = $Radius * 2
-    $path.AddArc($X, $Y, $d, $d, 180, 90)
-    $path.AddArc($X + $Width - $d, $Y, $d, $d, 270, 90)
-    $path.AddArc($X + $Width - $d, $Y + $Height - $d, $d, $d, 0, 90)
-    $path.AddArc($X, $Y + $Height - $d, $d, $d, 90, 90)
-    $path.CloseFigure()
-    return $path
-}
-
-function New-JDEditBitmap {
-    param([int]$Size)
-
-    $bmp = New-Object System.Drawing.Bitmap($Size, $Size,
-        [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
-    $g.Clear([System.Drawing.Color]::Transparent)
-
-    $pad = [single]([Math]::Max(0.5, $Size * 0.045))
-    $tileSize = [single]($Size - 2.0 * $pad)
-    $radius = [single]($Size * 0.22)
-    $tileRect = New-Object System.Drawing.RectangleF(
-        $pad, $pad, $tileSize, $tileSize)
-    $tilePath = New-RoundedRectanglePath $tileRect.X $tileRect.Y `
-        $tileRect.Width $tileRect.Height $radius
-
-    $whiteBrush = New-Object System.Drawing.SolidBrush(
-        [System.Drawing.Color]::FromArgb(255, 252, 252, 252))
-    $g.FillPath($whiteBrush, $tilePath)
-
-    $borderPen = New-Object System.Drawing.Pen(
-        [System.Drawing.Color]::FromArgb(28, 0, 0, 0),
-        [Math]::Max(0.6, $Size / 32.0))
-    $g.DrawPath($borderPen, $tilePath)
-
-    $penWidth = [single]([Math]::Max(1.4, $Size * 0.115))
-    $redPen = New-Object System.Drawing.Pen(
-        [System.Drawing.Color]::FromArgb(255, 224, 49, 49), $penWidth)
-    $greenPen = New-Object System.Drawing.Pen(
-        [System.Drawing.Color]::FromArgb(255, 22, 163, 74), $penWidth)
-    $bluePen = New-Object System.Drawing.Pen(
-        [System.Drawing.Color]::FromArgb(255, 37, 99, 235), $penWidth)
-    foreach ($pen in @($redPen, $greenPen, $bluePen)) {
-        $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-        $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-        $pen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
-    }
-
-    $topY = [single]($Size * 0.25)
-    $leftX = [single]($Size * 0.34)
-    $rightX = [single]($Size * 0.64)
-    $stemEndY = [single]($Size * 0.59)
-    $arcHeight = [single]($Size * 0.25)
-    $arcY = [single]($stemEndY - $arcHeight / 2.0)
-
-    $g.DrawLine($redPen, $leftX, $topY, $rightX, $topY)
-    $g.DrawLine($greenPen, $rightX, $topY, $rightX, $stemEndY)
-    $g.DrawArc($bluePen, $leftX, $arcY,
-        [single]($rightX - $leftX), $arcHeight, 0, 180)
-
-    $redPen.Dispose()
-    $greenPen.Dispose()
-    $bluePen.Dispose()
-    $g.Dispose()
-    return $bmp
-}
 
 function ConvertTo-IconImage {
     param([System.Drawing.Bitmap]$Bitmap)
@@ -171,31 +96,23 @@ if (-not $usePrebuiltIcons) {
 
 $sizes = @()
 $images = @()
-$bitmaps = @{}
 
-if ($usePrebuiltIcons) {
-    Write-Host "Using prebuilt JDEdit PNG icon series."
-    foreach ($item in $prebuiltIcons) {
-        $bmp = [System.Drawing.Bitmap]::FromFile($item.Path)
-        try {
-            if ($bmp.Width -ne $item.Size -or $bmp.Height -ne $item.Size) {
-                throw "Icon size mismatch: $($item.Path) is $($bmp.Width)x$($bmp.Height)"
-            }
-            [byte[]]$imageData = ConvertTo-IconImage $bmp
-            $sizes += $item.Size
-            $images += ,$imageData
-        }
-        finally {
-            $bmp.Dispose()
-        }
+Write-Host "Using prebuilt JDEdit PNG icon series."
+foreach ($item in $prebuiltIcons) {
+    if (-not (Test-Path -LiteralPath $item.Path)) {
+        throw "Missing icon resource: $($item.Path)"
     }
-} else {
-    $sizes = @(16, 24, 32, 48)
-    foreach ($size in $sizes) {
-        $bmp = New-JDEditBitmap $size
-        $bitmaps[$size] = $bmp
+    $bmp = [System.Drawing.Bitmap]::FromFile($item.Path)
+    try {
+        if ($bmp.Width -ne $item.Size -or $bmp.Height -ne $item.Size) {
+            throw "Icon size mismatch: $($item.Path) is $($bmp.Width)x$($bmp.Height)"
+        }
         [byte[]]$imageData = ConvertTo-IconImage $bmp
+        $sizes += $item.Size
         $images += ,$imageData
+    }
+    finally {
+        $bmp.Dispose()
     }
 }
 
@@ -222,24 +139,6 @@ $bw.Flush()
 $bw.Dispose()
 $fs.Dispose()
 
-[byte[]]$headerBytes = [byte[]]$images[[Array]::IndexOf($sizes, 32)]
-$header = New-Object System.Text.StringBuilder
-[void]$header.AppendLine("/* Auto-generated from assets/jdeedit-*.png. Do not edit by hand. */")
-[void]$header.AppendLine("static const unsigned char JDEditIconData[] = {")
-for ($i = 0; $i -lt $headerBytes.Length; $i += 16) {
-    [void]$header.Append("  ")
-    $lineEnd = [Math]::Min($i + 15, $headerBytes.Length - 1)
-    for ($j = $i; $j -le $lineEnd; $j++) {
-        [void]$header.AppendFormat("0x{0:x2}", $headerBytes[$j])
-        if ($j -ne $headerBytes.Length - 1) { [void]$header.Append(",") }
-        if ($j -ne $lineEnd) { [void]$header.Append(" ") }
-    }
-    [void]$header.AppendLine()
-}
-[void]$header.AppendLine("};")
-[System.IO.File]::WriteAllText($HeaderPath, $header.ToString(),
-    [System.Text.Encoding]::ASCII)
-
 $group = New-Object System.IO.MemoryStream
 $gw = New-Object System.IO.BinaryWriter($group)
 $gw.Write([uint16]0)
@@ -260,8 +159,6 @@ $gw.Flush()
 $groupBytes = $group.ToArray()
 $gw.Dispose()
 $group.Dispose()
-
-foreach ($bmp in $bitmaps.Values) { $bmp.Dispose() }
 
 if ($Exe -and (Test-Path $Exe)) {
     if (-not (Test-Path $ManifestFile)) {
@@ -323,4 +220,3 @@ public static class JDEditResources {
 }
 
 Write-Host "Generated ICO: $IcoPath"
-Write-Host "Generated runtime icon header: $HeaderPath"

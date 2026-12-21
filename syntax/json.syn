@@ -1,0 +1,16 @@
+[language]
+name=JSON
+extensions=json
+line_comment=
+block_start=
+block_end=
+string_quote="
+char_quote=
+preprocessor=
+markup=0
+
+[keywords]
+true false null
+
+[types]
+object array string number boolean

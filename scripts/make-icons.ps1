@@ -65,12 +65,6 @@ if ($cropY -lt 0) { $cropY = 0 }
 if ($cropX + $side -gt $imgW) { $cropX = $imgW - $side }
 if ($cropY + $side -gt $imgH) { $cropY = $imgH - $side }
 
-# Keep the full-resolution transparent master in sync with the source artwork.
-$transparentPath = Join-Path $AssetsDir "jdeedit-logo-transparent.png"
-if ([IO.Path]::GetFullPath($sourcePath) -ne [IO.Path]::GetFullPath($transparentPath)) {
-    Copy-Item -LiteralPath $sourcePath -Destination $transparentPath -Force
-}
-
 $source = [System.Drawing.Bitmap]::FromFile($sourcePath)
 try {
     foreach ($size in @(48, 32, 16)) {

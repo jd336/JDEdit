@@ -37,7 +37,22 @@
 #define SCF_DEFAULT 0x0000
 #endif
 #ifndef CFM_COLOR
-#define CFM_COLOR 0x40000000
+#define CFM_COLOR 0x40000000u
+#endif
+#ifndef CFM_FACE
+#define CFM_FACE 0x20000000u
+#endif
+#ifndef CFM_SIZE
+#define CFM_SIZE 0x80000000u
+#endif
+#ifndef CFM_BOLD
+#define CFM_BOLD 0x00000001u
+#endif
+#ifndef CFM_ITALIC
+#define CFM_ITALIC 0x00000002u
+#endif
+#ifndef CFM_WEIGHT
+#define CFM_WEIGHT 0x00400000u
 #endif
 
 #ifndef CP_UTF8
@@ -79,8 +94,10 @@ typedef struct {
     int tyHash[HL_WORD_HASH_SIZE];
 } SyntaxDef;
 
-/* CHARFORMATW / CHARFORMAT2W compatible layout. RichEdit 4.1 is a Unicode
-   control, so ANSI CHARFORMAT must never be sent to it. */
+/* CHARFORMAT2W layout. RichEdit 4.1 is a Unicode control, so ANSI
+   CHARFORMAT must never be sent to it. A color-only CHARFORMATW sent with
+   SCF_DEFAULT resets RichEdit's typing font to the system UI font, so all
+   format calls use the full control font description. */
 typedef struct {
     UINT cbSize;
     DWORD dwMask;
@@ -91,7 +108,67 @@ typedef struct {
     BYTE bCharSet;
     BYTE bPitchAndFamily;
     WCHAR szFaceName[32];
-} JCharFormatW;
+    WORD wWeight;
+    SHORT sSpacing;
+    COLORREF crBackColor;
+    LCID lcid;
+    DWORD dwReserved;
+    SHORT sStyle;
+    WORD wKerning;
+    BYTE bUnderlineType;
+    BYTE bAnimation;
+    BYTE bRevAuthor;
+    BYTE bReserved1;
+} JCharFormat2W;
+
+/* RichEdit 4.1 does not implement WM_GETFONT, so main.c supplies the editor
+   face and pixel height explicitly whenever the editor font is created or
+   changed. */
+static WCHAR g_hlFace[LF_FACESIZE] = L"Courier New";
+static LONG g_hlPixelHeight = 18;
+
+void Highlight_SetFont(const WCHAR *face, int pixelHeight)
+{
+    ZeroMemory(g_hlFace, sizeof(g_hlFace));
+    if (face && face[0])
+        lstrcpynW(g_hlFace, face, LF_FACESIZE);
+    else
+        lstrcpynW(g_hlFace, L"Courier New", LF_FACESIZE);
+    if (pixelHeight < 9) pixelHeight = 9;
+    if (pixelHeight > 96) pixelHeight = 96;
+    g_hlPixelHeight = pixelHeight;
+}
+
+/* Populate a CHARFORMAT2W matching the editor's configured font.
+   yHeight is in twips (1/20 point), while the HFONT stores pixel height. */
+static void InitEditorCharFormat(HWND edit, JCharFormat2W *cf,
+                                 COLORREF color, BOOL includeFont)
+{
+    HDC dc;
+    int dpi;
+
+    ZeroMemory(cf, sizeof(*cf));
+    cf->cbSize = sizeof(*cf);
+    cf->dwMask = CFM_COLOR;
+    cf->crTextColor = color;
+    if (!includeFont) return;
+
+    dpi = 96;
+    dc = GetDC(edit);
+    if (dc) {
+        int d = GetDeviceCaps(dc, LOGPIXELSY);
+        if (d > 0) dpi = d;
+        ReleaseDC(edit, dc);
+    }
+    cf->dwMask |= CFM_FACE | CFM_SIZE | CFM_BOLD | CFM_ITALIC | CFM_WEIGHT;
+    cf->dwEffects = 0;
+    cf->yHeight = MulDiv(g_hlPixelHeight, 1440, dpi);
+    if (cf->yHeight <= 0) cf->yHeight = 240;
+    cf->bCharSet = DEFAULT_CHARSET;
+    cf->bPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
+    lstrcpynW(cf->szFaceName, g_hlFace, LF_FACESIZE);
+    cf->wWeight = FW_NORMAL;
+}
 
 /* One syntax-colored span in RichEdit UTF-16 character units. */
 typedef struct {
@@ -113,6 +190,7 @@ typedef struct {
     int spanCap;
     int paintedStart;
     int paintedEnd;
+    int docCpLen;
 } HighlightCache;
 
 static char g_exeDir[MAX_PATH] = "";
@@ -165,6 +243,21 @@ static int *BuildUtf8WideMap(const char *text, int len)
         unsigned char b = (unsigned char)text[bi];
         int seq = 1, units = 1, k;
 
+        /* RichEdit stores a paragraph break as one UTF-16 unit while
+           WM_GETTEXT expands it to CRLF. Collapse CRLF (and lone CR/LF)
+           so span offsets match EM_SETSEL / EM_SETCHARFORMAT positions. */
+        if (b == '\r' || b == '\n') {
+            if (b == '\r' && bi + 1 < len && text[bi + 1] == '\n') {
+                map[bi] = wi;
+                map[bi + 1] = wi;
+                bi += 2;
+            } else {
+                map[bi] = wi;
+                bi += 1;
+            }
+            wi += 1;
+            continue;
+        }
         if (b >= 0xC2 && b <= 0xDF && bi + 1 < len &&
             ((unsigned char)text[bi + 1] & 0xC0) == 0x80) {
             seq = 2;
@@ -475,14 +568,21 @@ static COLORREF TokenColor(int kind, BOOL dark)
 /* Color a UTF-16 range. The caller controls redraw and selection visibility. */
 static void ColorRangeWide(HWND edit, int ws, int we, COLORREF color)
 {
-    JCharFormatW cf;
+    JCharFormat2W cf;
 
     if (we <= ws) return;
     SendMessageW(edit, EM_SETSEL, (WPARAM)ws, (LPARAM)we);
-    ZeroMemory(&cf, sizeof(cf));
-    cf.cbSize = sizeof(cf);
-    cf.dwMask = CFM_COLOR;
-    cf.crTextColor = color;
+    InitEditorCharFormat(edit, &cf, color, FALSE);
+    SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+}
+
+static void FormatRangeFull(HWND edit, int ws, int we, COLORREF color)
+{
+    JCharFormat2W cf;
+
+    if (we <= ws) return;
+    SendMessageW(edit, EM_SETSEL, (WPARAM)ws, (LPARAM)we);
+    InitEditorCharFormat(edit, &cf, color, TRUE);
     SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
 }
 
@@ -496,13 +596,13 @@ static const char *LanguageForPath(const char *path)
     if (lstrcmpiA(dot, ".c") == 0 || lstrcmpiA(dot, ".h") == 0) return "c";
     if (lstrcmpiA(dot, ".cpp") == 0 || lstrcmpiA(dot, ".hpp") == 0 ||
         lstrcmpiA(dot, ".cc") == 0 || lstrcmpiA(dot, ".cxx") == 0)
-        return "cpp";
+        return "c";
     if (lstrcmpiA(dot, ".java") == 0) return "java";
     if (lstrcmpiA(dot, ".js") == 0 || lstrcmpiA(dot, ".jsx") == 0 ||
         lstrcmpiA(dot, ".mjs") == 0 || lstrcmpiA(dot, ".cjs") == 0)
         return "javascript";
     if (lstrcmpiA(dot, ".ts") == 0 || lstrcmpiA(dot, ".tsx") == 0)
-        return "typescript";
+        return "javascript";
     if (lstrcmpiA(dot, ".go") == 0) return "go";
     if (lstrcmpiA(dot, ".py") == 0 || lstrcmpiA(dot, ".pyw") == 0)
         return "python";
@@ -762,7 +862,8 @@ static void BuildCache(HWND edit, const char *path, BOOL darkMode)
 
     textLen = (LONG)SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0);
     hasSyntax = lang[0] && LoadSyntax(lang);
-    if (!hasSyntax || textLen <= 0 || textLen > MAX_HIGHLIGHT_CHARS) {
+    if (textLen <= 0 || textLen > MAX_HIGHLIGHT_CHARS) {
+        g_hl.docCpLen = (int)textLen;
         g_hl.valid = TRUE;
         return;
     }
@@ -771,20 +872,28 @@ static void BuildCache(HWND edit, const char *path, BOOL darkMode)
         char *text = GetEditorTextUtf8(edit);
         int len, *b2w;
         if (!text) {
+            g_hl.docCpLen = (int)textLen;
             g_hl.valid = TRUE;
             return;
         }
         len = (int)strlen(text);
         if (len <= 0 || len > MAX_HIGHLIGHT_CHARS) {
             free(text);
+            g_hl.docCpLen = (int)textLen;
             g_hl.valid = TRUE;
             return;
         }
         b2w = BuildUtf8WideMap(text, len);
         if (b2w) {
-            BuildHighlightSpans(text, len, lang, b2w,
-                                &g_hl.spans, &g_hl.spanCount, &g_hl.spanCap);
+            /* +1 for RichEdit's final paragraph mark. */
+            g_hl.docCpLen = b2w[len] + 1;
+            if (hasSyntax) {
+                BuildHighlightSpans(text, len, lang, b2w,
+                                    &g_hl.spans, &g_hl.spanCount, &g_hl.spanCap);
+            }
             free(b2w);
+        } else {
+            g_hl.docCpLen = (int)textLen;
         }
         free(text);
     }
@@ -925,7 +1034,7 @@ BOOL Highlight_IsCodePath(const char *path)
 void Highlight_Apply(HWND edit, const char *path, BOOL darkMode)
 {
     LONG textLen;
-    JCharFormatW cf;
+    JCharFormat2W cf;
     COLORREF bg, fg;
     int viewStart = 0, viewEnd = 0;
     BOOL wasModified;
@@ -938,28 +1047,172 @@ void Highlight_Apply(HWND edit, const char *path, BOOL darkMode)
     fg = TokenColor(0, darkMode);
     SendMessageW(edit, EM_SETBKGNDCOLOR, 0, (LPARAM)bg);
 
-    ZeroMemory(&cf, sizeof(cf));
-    cf.cbSize = sizeof(cf);
-    cf.dwMask = CFM_COLOR;
-    cf.crTextColor = fg;
-    SendMessageW(edit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
-    /* Keep caret/typing formatting consistent after a theme switch. */
+    /* Apply the full editor font and foreground to the whole range through
+       SCF_SELECTION, not just SCF_ALL: RichEdit keeps a separate format on
+       paragraph marks, and pressing Enter copies that format into the new
+       paragraph. A color-only or SCF_ALL reset leaves paragraph marks in the
+       control default (Calibri), which is why typed lines changed font. */
+    InitEditorCharFormat(edit, &cf, fg, TRUE);
     SendMessageW(edit, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
+    {
+        DWORD selStart = 0, selEnd = 0;
+        POINTL scrollPos;
+        BOOL haveScroll;
+        SendMessageW(edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+        ZeroMemory(&scrollPos, sizeof(scrollPos));
+        haveScroll = SendMessageW(edit, EM_GETSCROLLPOS, 0,
+                                  (LPARAM)&scrollPos) != 0;
+        SendMessageW(edit, WM_SETREDRAW, FALSE, 0);
+        SendMessageW(edit, EM_HIDESELECTION, TRUE, 0);
+        SendMessageW(edit, EM_SETSEL, 0, (LPARAM)(textLen + 1));
+        SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+        SendMessageW(edit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
+        if (haveScroll)
+            SendMessageW(edit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollPos);
+        SendMessageW(edit, EM_HIDESELECTION, FALSE, 0);
+        SendMessageW(edit, WM_SETREDRAW, TRUE, 0);
+    }
 
     BuildCache(edit, path, darkMode);
-    if (!g_hl.valid || g_hl.spanCount <= 0 ||
-        textLen <= 0 || textLen > MAX_HIGHLIGHT_CHARS) {
+    if (textLen <= 0 || textLen > MAX_HIGHLIGHT_CHARS) {
         SendMessageW(edit, EM_SETMODIFY, (WPARAM)wasModified, 0);
         InvalidateRect(edit, NULL, TRUE);
         return;
     }
 
-    if (GetVisibleHighlightRange(edit, (int)textLen, &viewStart, &viewEnd)) {
+    if (GetVisibleHighlightRange(edit,
+                                 g_hl.docCpLen > 0 ? g_hl.docCpLen : (int)textLen,
+                                 &viewStart, &viewEnd)) {
         ApplyHighlightRange(edit, viewStart, viewEnd, fg, darkMode);
         g_hl.paintedStart = viewStart;
         g_hl.paintedEnd = viewEnd;
     }
     SendMessageW(edit, EM_SETMODIFY, (WPARAM)wasModified, 0);
+}
+
+/* Refresh just the caret line while typing. Formatting the whole viewport on
+   every keystroke moved the selection hundreds of times and made the caret
+   blink twice; restricting the update to the edited line keeps typing fluid
+   while still applying the editor face/size immediately to new paragraphs. */
+static void ApplyHighlightLine(HWND edit, int lineStart, int lineEnd,
+                               int fmtEnd, COLORREF baseFg, BOOL darkMode)
+{
+    DWORD selStart = 0, selEnd = 0;
+    POINTL scrollPos;
+    BOOL haveScroll = FALSE;
+    BOOL wasModified;
+    int lo, hi, firstSpan, k;
+    JCharFormat2W cf;
+
+    wasModified = (BOOL)SendMessageW(edit, EM_GETMODIFY, 0, 0);
+    SendMessageW(edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+    ZeroMemory(&scrollPos, sizeof(scrollPos));
+    haveScroll = SendMessageW(edit, EM_GETSCROLLPOS, 0,
+                              (LPARAM)&scrollPos) != 0;
+
+    SendMessageW(edit, WM_SETREDRAW, FALSE, 0);
+
+    if (fmtEnd > lineStart) {
+        FormatRangeFull(edit, lineStart, fmtEnd, baseFg);
+    }
+    if (lineEnd > lineStart && g_hl.spanCount > 0) {
+        lo = 0;
+        hi = g_hl.spanCount - 1;
+        firstSpan = g_hl.spanCount;
+        while (lo <= hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (g_hl.spans[mid].end > lineStart) {
+                firstSpan = mid;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        for (k = firstSpan; k < g_hl.spanCount; ++k) {
+            HlSpan *sp = &g_hl.spans[k];
+            int s, e;
+            if (sp->start >= lineEnd) break;
+            s = sp->start > lineStart ? sp->start : lineStart;
+            e = sp->end < lineEnd ? sp->end : lineEnd;
+            if (e > s)
+                ColorRangeWide(edit, s, e,
+                               TokenColor((int)sp->kind, darkMode));
+        }
+    }
+
+    /* Keep the typing style at the caret aligned with the editor font so the
+       next typed character does not fall back to the RichEdit control font. */
+    SendMessageW(edit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
+    if (selStart == selEnd) {
+        InitEditorCharFormat(edit, &cf, baseFg, TRUE);
+        SendMessageW(edit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selStart);
+        SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+        SendMessageW(edit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
+    }
+    if (haveScroll) {
+        SendMessageW(edit, EM_SETSCROLLPOS, 0, (LPARAM)&scrollPos);
+    }
+    SendMessageW(edit, EM_SETMODIFY, (WPARAM)wasModified, 0);
+    SendMessageW(edit, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(edit, NULL, FALSE);
+}
+
+/* Re-tokenize and repaint only the caret line during typing. The
+   document-wide font/colour reset belongs to Highlight_Apply (load, theme or
+   font change); doing it on every keystroke is slow and resets paragraph
+   formatting. */
+void Highlight_Refresh(HWND edit, const char *path, BOOL darkMode)
+{
+    LONG textLenWm;
+    int cpLen, cpStart, line, lineStart, lineLen, lineEnd, fmtEnd;
+    BOOL wasModified;
+
+    if (!edit || !IsWindow(edit)) return;
+
+    wasModified = (BOOL)SendMessageW(edit, EM_GETMODIFY, 0, 0);
+    textLenWm = (LONG)SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0);
+    BuildCache(edit, path, darkMode);
+    if (textLenWm <= 0 || textLenWm > MAX_HIGHLIGHT_CHARS) {
+        SendMessageW(edit, EM_SETMODIFY, (WPARAM)wasModified, 0);
+        return;
+    }
+    cpLen = g_hl.docCpLen > 0 ? g_hl.docCpLen : (int)textLenWm;
+    {
+        DWORD selStart = 0, selEnd = 0;
+        SendMessageW(edit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+        cpStart = (int)selStart;
+    }
+    if (cpStart < 0) cpStart = 0;
+    if (cpStart > cpLen) cpStart = cpLen;
+
+    line = (int)SendMessageW(edit, EM_LINEFROMCHAR, (WPARAM)cpStart, 0);
+    if (line < 0) line = 0;
+    lineStart = (int)SendMessageW(edit, EM_LINEINDEX, (WPARAM)line, 0);
+    if (lineStart < 0) lineStart = 0;
+    if (lineStart > cpLen) lineStart = cpLen;
+    lineLen = (int)SendMessageW(edit, EM_LINELENGTH, (WPARAM)lineStart, 0);
+    if (lineLen < 0) lineLen = 0;
+    lineEnd = lineStart + lineLen;
+    if (lineEnd > cpLen) lineEnd = cpLen;
+    fmtEnd = lineEnd + 1;
+    if (fmtEnd > cpLen) fmtEnd = cpLen;
+
+    ApplyHighlightLine(edit, lineStart, lineEnd, fmtEnd,
+                       TokenColor(0, darkMode), darkMode);
+    /* Force the next scroll/viewport refresh to repaint the visible range
+       with the updated tokenization (multi-line comments/strings, pastes). */
+    g_hl.paintedStart = 0;
+    g_hl.paintedEnd = 0;
+    SendMessageW(edit, EM_SETMODIFY, (WPARAM)wasModified, 0);
+}
+
+void Highlight_SetDefaultFormat(HWND edit, COLORREF color)
+{
+    JCharFormat2W cf;
+
+    if (!edit || !IsWindow(edit)) return;
+    InitEditorCharFormat(edit, &cf, color, TRUE);
+    SendMessageW(edit, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
 }
 
 void Highlight_Viewport(HWND edit, const char *path, BOOL darkMode)
@@ -980,7 +1233,8 @@ void Highlight_Viewport(HWND edit, const char *path, BOOL darkMode)
 
     textLen = (LONG)SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0);
     if (textLen <= 0 || textLen > MAX_HIGHLIGHT_CHARS) return;
-    if (!GetVisibleHighlightRange(edit, (int)textLen, &viewStart, &viewEnd))
+    if (g_hl.docCpLen <= 0) return;
+    if (!GetVisibleHighlightRange(edit, g_hl.docCpLen, &viewStart, &viewEnd))
         return;
     if (viewStart >= g_hl.paintedStart && viewEnd <= g_hl.paintedEnd)
         return;

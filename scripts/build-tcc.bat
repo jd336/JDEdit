@@ -37,6 +37,7 @@ if not "%ERRORLEVEL%"=="0" (
   "%ROOT%\src\sha256.c" ^
   "%ROOT%\src\jregex.c" ^
   "%ROOT%\src\jsonfmt.c" ^
+  "%ROOT%\src\explorer.c" ^
   "%ROOT%\src\compat\comdlg32.def" ^
   "%ROOT%\src\compat\comctl32.def" ^
   -o "%OUT%\JDEdit.exe"

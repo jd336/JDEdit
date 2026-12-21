@@ -290,11 +290,6 @@ static TermLine *ScreenLine(TermState *t, int screenRow)
     return BufferLine(b, base + screenRow);
 }
 
-static TermLine *LogicalLine(TermState *t, int lineIndex)
-{
-    return BufferLine(ActiveBuffer(t), lineIndex);
-}
-
 static void UpdateScrollBar(TermState *t)
 {
     SCROLLINFO si;
@@ -1249,9 +1244,48 @@ void TermAppendWide(HWND hwnd, const WCHAR *wide, int len)
 void TermClear(HWND hwnd)
 {
     TermState *t = StateOf(hwnd);
+    TermCell *keep = NULL;
+    int keepCols = 0;
+    int keepCx = 0;
+
     if (!t) return;
     if (t->altMode) LeaveAltScreen(t);
+
+    /* Clearing only wipes the terminal model locally; the persistent shell
+       (or a running console program) still believes its cursor is on the
+       current line and will not repaint the prompt by itself. Keep that
+       active cursor line (normally the cmd.exe prompt with any partially
+       typed command) and move it to the top-left of the cleaned screen. */
+    {
+        TermLine *cur = ScreenLine(t, t->cy);
+        if (cur && cur->cells && t->cols > 0) {
+            keepCols = cur->cols < t->cols ? cur->cols : t->cols;
+            if (keepCols > 0) {
+                keep = (TermCell *)malloc((size_t)keepCols * sizeof(TermCell));
+                if (keep) {
+                    memcpy(keep, cur->cells,
+                           (size_t)keepCols * sizeof(TermCell));
+                    keepCx = t->cx;
+                }
+            }
+        }
+    }
+
     ResetTerminal(t);
+
+    if (keep) {
+        TermLine *dst = BufferLine(&t->mainBuf, 0);
+        if (dst && dst->cells) {
+            int n = keepCols < dst->cols ? keepCols : dst->cols;
+            memcpy(dst->cells, keep, (size_t)n * sizeof(TermCell));
+        }
+        if (keepCx < 0) keepCx = 0;
+        if (keepCx >= t->cols) keepCx = t->cols - 1;
+        t->cx = keepCx;
+        t->cy = 0;
+        free(keep);
+        UpdateScrollBar(t);
+    }
     InvalidateRect(hwnd, NULL, FALSE);
 }
 

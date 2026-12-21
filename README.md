@@ -30,6 +30,8 @@ syntax\
 
 ### Editing
 
+- Double-clicking empty space in the bottom tab bar quickly creates a new untitled document.
+- Open code files use live syntax highlighting while typing, with new text matching the existing font and style; Chinese IME composition is supported, while plain text files stay lightweight without highlighting.
 - Multi-tab editing with save-state feedback.
 - Tab character insertion in the editor.
 - Find and replace panel with next/previous navigation, match highlighting, case-sensitive option, and regular expression search.
@@ -74,6 +76,11 @@ syntax\
 ### Interface
 
 - Light and dark themes for menus, tabs, panels, scrollbars, dialogs, and Markdown preview.
+- A right-side menu-bar icon opens a resizable directory tree panel, initially located at the current document directory.
+- The tree supports single-click file opening, expand/collapse, automatic refresh and locate for the active document, an up-one-level button, and the `Alt+Up` shortcut.
+- The internal `cache` directory is hidden from the tree; drag a folder onto the output panel to change its working directory, or drag a file to append its full path to the command line.
+- The output panel Clear button behaves like `cls` when idle and returns to a command prompt; while a program is running it only clears previous output and keeps new output visible.
+- Stopping a running program prints a termination notice and returns to the prompt; Git and other tool commands run directly in the current working directory without an extra directory-change prefix.
 - Grouped language menu based on installed language files, with 52 locale resource files in `lang/`.
 - Optional Windows Explorer context-menu integration from the Help menu for known non-binary text and code files.
 - Compact native menus and persistent settings in `JDEdit.ini`.

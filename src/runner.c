@@ -713,6 +713,128 @@ void RunnerResize(JRunner *runner, int cols, int rows)
                  ((DWORD)(unsigned short)rows << 16));
 }
 
+typedef struct {
+    DWORD pid;
+    DWORD ppid;
+} JdProcNode;
+
+typedef struct {
+    DWORD dwSize;
+    DWORD cntUsage;
+    DWORD th32ProcessID;
+    DWORD th32DefaultHeapID;
+    DWORD th32ModuleID;
+    DWORD cntThreads;
+    DWORD th32ParentProcessID;
+    LONG pcPriClassBase;
+    DWORD dwFlags;
+    char szExeFile[MAX_PATH];
+} JD_PROCESSENTRY32A;
+
+#define JD_TH32CS_SNAPPROCESS 0x00000002u
+
+static BOOL JdIsConsoleHostName(const char *name)
+{
+    return lstrcmpiA(name, "conhost.exe") == 0 ||
+           lstrcmpiA(name, "OpenConsole.exe") == 0 ||
+           lstrcmpiA(name, "WindowsTerminal.exe") == 0;
+}
+
+static BOOL JdKillShellChildren(DWORD shellPid)
+{
+    typedef HANDLE (WINAPI *SnapFn)(DWORD, DWORD);
+    typedef BOOL (WINAPI *EnumFn)(HANDLE, LPVOID);
+    SnapFn pSnap = (SnapFn)(void *)FindKernelProc("CreateToolhelp32Snapshot");
+    EnumFn pFirst = (EnumFn)(void *)FindKernelProc("Process32First");
+    EnumFn pNext = (EnumFn)(void *)FindKernelProc("Process32Next");
+    JD_PROCESSENTRY32A *entries;
+    JdProcNode *nodes;
+    BOOL *marked;
+    int count = 0, i, j, pass, killed = 0;
+    HANDLE snap;
+
+    if (!pSnap || !pFirst || !pNext || shellPid == 0)
+        return FALSE;
+    snap = pSnap(JD_TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE || snap == NULL) return FALSE;
+
+    entries = (JD_PROCESSENTRY32A *)malloc(sizeof(JD_PROCESSENTRY32A) * 1024);
+    nodes = (JdProcNode *)malloc(sizeof(JdProcNode) * 1024);
+    marked = (BOOL *)malloc(sizeof(BOOL) * 1024);
+    if (!entries || !nodes || !marked) {
+        if (entries) free(entries);
+        if (nodes) free(nodes);
+        if (marked) free(marked);
+        CloseHandle(snap);
+        return FALSE;
+    }
+
+    entries[0].dwSize = sizeof(JD_PROCESSENTRY32A);
+    if (pFirst(snap, entries)) {
+        do {
+            if (count >= 1024) break;
+            if (entries[0].th32ProcessID == 0) continue;
+            if (JdIsConsoleHostName(entries[0].szExeFile)) continue;
+            nodes[count].pid = entries[0].th32ProcessID;
+            nodes[count].ppid = entries[0].th32ParentProcessID;
+            marked[count] = FALSE;
+            count++;
+            entries[0].dwSize = sizeof(JD_PROCESSENTRY32A);
+        } while (pNext(snap, entries));
+    }
+    CloseHandle(snap);
+
+    for (pass = 0; pass < count; ++pass) {
+        BOOL changed = FALSE;
+        for (i = 0; i < count; ++i) {
+            if (marked[i]) continue;
+            if (nodes[i].ppid == shellPid) {
+                marked[i] = TRUE;
+                changed = TRUE;
+                continue;
+            }
+            for (j = 0; j < count; ++j) {
+                if (marked[j] && nodes[i].ppid == nodes[j].pid) {
+                    marked[i] = TRUE;
+                    changed = TRUE;
+                    break;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    /* Kill deepest descendants first so cmd.exe itself stays alive and can
+       print its next prompt as soon as the foreground job exits. */
+    for (pass = 0; pass < 2; ++pass) {
+        for (i = count - 1; i >= 0; --i) {
+            HANDLE proc;
+            if (!marked[i]) continue;
+            proc = OpenProcess(PROCESS_TERMINATE, FALSE, nodes[i].pid);
+            if (proc) {
+                if (TerminateProcess(proc, 1)) killed++;
+                CloseHandle(proc);
+            }
+        }
+        if (killed > 0) break;
+    }
+
+    free(entries);
+    free(nodes);
+    free(marked);
+    return killed > 0;
+}
+
+void RunnerInterrupt(JRunner *runner)
+{
+    if (runner == NULL || !runner->running) return;
+    /* In both ConPTY and pipe-fallback mode JDEdit's persistent shell is
+       cmd.exe /K.  Terminate the foreground command's process tree while
+       keeping cmd.exe alive so it prints its prompt again immediately. */
+    JdKillShellChildren(runner->processId);
+    return;
+}
+
 void RunnerStop(JRunner *runner)
 {
     if (runner == NULL || !runner->running) return;
@@ -753,4 +875,48 @@ BOOL RunnerIsRunning(const JRunner *runner)
 BOOL RunnerIsPty(const JRunner *runner)
 {
     return runner != NULL && runner->pty;
+}
+
+/* The persistent cmd.exe shell stays alive at all times, so RunnerIsRunning
+   cannot tell whether an actual foreground program is executing. Inspect the
+   process tree for a non-console child of our shell process. */
+BOOL RunnerHasActiveChild(const JRunner *runner)
+{
+    typedef HANDLE (WINAPI *SnapFn)(DWORD, DWORD);
+    typedef BOOL (WINAPI *EnumFn)(HANDLE, LPVOID);
+    SnapFn pSnap = (SnapFn)(void *)FindKernelProc("CreateToolhelp32Snapshot");
+    EnumFn pFirst = (EnumFn)(void *)FindKernelProc("Process32First");
+    EnumFn pNext = (EnumFn)(void *)FindKernelProc("Process32Next");
+    JD_PROCESSENTRY32A *entries;
+    HANDLE snap;
+    BOOL found = FALSE;
+    int count = 0;
+
+    if (!runner || !runner->running || !runner->processId) return FALSE;
+    if (!pSnap || !pFirst || !pNext) return FALSE;
+    snap = pSnap(JD_TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE || snap == NULL) return FALSE;
+
+    entries = (JD_PROCESSENTRY32A *)malloc(sizeof(JD_PROCESSENTRY32A) * 1024);
+    if (!entries) {
+        CloseHandle(snap);
+        return FALSE;
+    }
+    entries[0].dwSize = sizeof(JD_PROCESSENTRY32A);
+    if (pFirst(snap, entries)) {
+        do {
+            if (count >= 1024) break;
+            ++count;
+            if (entries[0].th32ProcessID != 0 &&
+                entries[0].th32ParentProcessID == runner->processId &&
+                !JdIsConsoleHostName(entries[0].szExeFile)) {
+                found = TRUE;
+                break;
+            }
+            entries[0].dwSize = sizeof(JD_PROCESSENTRY32A);
+        } while (pNext(snap, entries));
+    }
+    free(entries);
+    CloseHandle(snap);
+    return found;
 }
