@@ -276,6 +276,7 @@ static BOOL g_findStale = FALSE;
 #endif
 
 #define APP_NAME "JDEdit"
+#define APP_VERSION "1.0.0"
 #define INI_NAME "JDEdit.ini"
 
 /* Files above this size use streaming load/save and skip full-document
@@ -692,6 +693,20 @@ static void PaintMenuBarTrailing(HWND hwnd);
 static const char *Tr(const char *key, const char *fallback)
 {
     return I18n_T(key, fallback);
+}
+
+static const char *AboutText(void)
+{
+    static char text[1024];
+    const char *localized = Tr("about.text",
+        "JDEdit " APP_VERSION "\nJingDang Text Editor\n"
+        "A lightweight, portable native Windows text and code editor with "
+        "local history, Markdown preview, an integrated terminal, and "
+        "practical developer tools.");
+    const char *nl = strchr(localized, '\n');
+    const char *desc = nl ? nl + 1 : localized;
+    wsprintfA(text, "%s %s\n%s", APP_NAME, APP_VERSION, desc);
+    return text;
 }
 
 static HWND g_msgBox;
@@ -9319,8 +9334,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         case ID_HELP_ABOUT:
-            JMessageBox(hwnd, Tr("about.text",
-                "JDEdit 0.5 M5\nJingDang Text Editor"),
+            JMessageBox(hwnd, AboutText(),
                 Tr("help.about", "About"), MB_OK | MB_ICONINFORMATION);
             return 0;
         }
